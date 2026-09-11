@@ -31,6 +31,43 @@ export type GateContext = {
 
 export type GateResult = { ok: boolean; code: string; detail: string };
 
+export type ModelFacade = {
+  current(): unknown;
+  resolve(spec: string): unknown;
+  family(model: unknown): string;
+};
+
+export type ModelFamilies = { author: string | null; verifier: string | null };
+
+/** Resolve both lineages; the model may change mid-session, so this is read at every gate evaluation. */
+export function modelFamilies(models: ModelFacade): ModelFamilies {
+  try {
+    const author = models.current();
+    const verifier = models.resolve(VERIFIER_ROLE);
+    return {
+      author: author ? models.family(author) : null,
+      verifier: verifier ? models.family(verifier) : null,
+    };
+  } catch {
+    return { author: null, verifier: null };
+  }
+}
+
+export function sameFamily(families: ModelFamilies): boolean {
+  return Boolean(families.author && families.verifier && families.author === families.verifier);
+}
+
+export function applyFamilyVeto(gate: GateResult, families: ModelFamilies): GateResult {
+  if (gate.ok && sameFamily(families)) {
+    return {
+      ok: false,
+      code: "same-family",
+      detail: `author and ${VERIFIER_ROLE} both resolve to the ${families.author} family, so the check is not independent`,
+    };
+  }
+  return gate;
+}
+
 export function computeRevision(mutations: readonly Mutation[]): string {
   const body = mutations.map((m) => `${m.seq}\t${m.tool}\t${m.path}`).join("\n");
   return createHash("sha256").update(body).digest("hex").slice(0, 16);
@@ -124,12 +161,15 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const evaluate = (cwd: string): GateResult =>
-    checkReceipt(readReceipt(cwd), {
-      revision: computeRevision(mutations),
-      lastMutationAt,
-      lastVerifierAt,
-    });
+  const evaluate = (ctx: { cwd: string; models: ModelFacade }): GateResult =>
+    applyFamilyVeto(
+      checkReceipt(readReceipt(ctx.cwd), {
+        revision: computeRevision(mutations),
+        lastMutationAt,
+        lastVerifierAt,
+      }),
+      modelFamilies(ctx.models),
+    );
 
   pi.registerCommand("verdict", {
     description: "Runtime verification gate: on, once, off, reset, status",
@@ -144,27 +184,18 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       }
 
       if (command === "on" || command === "once") {
-        let authorFamily: string | null = null;
-        let verifierFamily: string | null = null;
-        try {
-          const author = ctx.models.current();
-          const verifier = ctx.models.resolve(VERIFIER_ROLE);
-          authorFamily = author ? ctx.models.family(author) : null;
-          verifierFamily = verifier ? ctx.models.family(verifier) : null;
-        } catch (error) {
-          pi.logger.warn("[verdict] model family resolution failed", error);
-        }
+        const families = modelFamilies(ctx.models);
 
-        if (!verifierFamily) {
+        if (!families.verifier) {
           ctx.ui.notify(
             `Verdict: cannot resolve ${VERIFIER_ROLE}. Add it to modelRoles in ~/.omp/agent/config.yml and install agents/verifier.md.`,
             "info",
           );
           return;
         }
-        if (authorFamily && authorFamily === verifierFamily) {
+        if (sameFamily(families)) {
           ctx.ui.notify(
-            `Verdict: author and ${VERIFIER_ROLE} share a model family. Point the role at another vendor.`,
+            `Verdict: author and ${VERIFIER_ROLE} share the ${families.author} model family. Point the role at another vendor.`,
             "info",
           );
           return;
@@ -190,7 +221,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         return;
       }
 
-      const gate = armed === "off" ? null : evaluate(ctx.cwd);
+      const gate = armed === "off" ? null : evaluate(ctx);
       ctx.ui.notify(
         [
           `Verdict: ${armed}`,
@@ -236,7 +267,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       }
 
       const revision = computeRevision(mutations);
-      const gate = evaluate(ctx.cwd);
+      const gate = evaluate(ctx);
       if (gate.ok) {
         outcome = "verified";
         if (armed === "once") applyMode("off");

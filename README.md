@@ -66,12 +66,16 @@ O runtime aceita quando **todas** valem:
 - `verdict` é `"pass"`
 - um spawn de `verifier` foi observado **depois** da última mudança
 - o `at` do receipt é posterior à última mudança
+- autor e verificador **não** pertencem à mesma família de modelo
+
+A última é reavaliada a cada encerramento, não só ao armar: trocar de modelo no meio da sessão (`/model`, `prewalk`, `plan-yolo`) força a checagem a refazer o cálculo em vez de confiar no que valia no início.
 
 ## Limites conhecidos
 
 - **O receipt não é criptograficamente vinculado.** O portão garante processo, não segurança: quem quiser forjar, forja. Ele existe contra conclusão prematura, não contra adversário.
 - **`on` é intrusivo** em sessão longa: bloqueia em todo encerramento com mudanças não verificadas. Use `once`.
 - **Verificação fraca** — se o verificador escrever `pass` sem rodar nada, o portão passa. `checks[]` fica para auditoria humana.
+- **Família desconhecida não bloqueia.** Se o OMP não resolver a família de um dos dois lados, o veto não se aplica — os outros quatro fatos continuam valendo.
 - Sem mudança de arquivo, não há o que verificar: conversa e pesquisa encerram em silêncio.
 
 ## Arquivos

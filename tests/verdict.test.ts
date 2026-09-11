@@ -1,14 +1,25 @@
 import { describe, expect, test } from "bun:test";
 import {
+  applyFamilyVeto,
   checkReceipt,
   computeRevision,
   extractMutationPaths,
   isReceiptPath,
   mentionsVerifier,
+  modelFamilies,
+  sameFamily,
+  type ModelFacade,
   type Mutation,
 } from "../extensions/verdict";
 
 const mutation = (seq: number, path: string): Mutation => ({ seq, tool: "edit", path });
+
+/** Stub facade: `current`/`resolve` return the family token directly. */
+const facade = (author: string | null, verifier: string | null): ModelFacade => ({
+  current: () => author,
+  resolve: () => verifier,
+  family: (model) => String(model),
+});
 
 describe("computeRevision", () => {
   test("is stable for the same change set", () => {
@@ -77,6 +88,54 @@ describe("mentionsVerifier", () => {
   test("ignores spawns of other agents", () => {
     expect(mentionsVerifier({ tasks: [{ agent: "scout" }] })).toBe(false);
     expect(mentionsVerifier({})).toBe(false);
+  });
+});
+
+describe("modelFamilies", () => {
+  test("reads both lineages", () => {
+    expect(modelFamilies(facade("openai", "anthropic"))).toEqual({ author: "openai", verifier: "anthropic" });
+  });
+
+  test("reports an unresolvable verifier instead of inventing one", () => {
+    expect(modelFamilies(facade("openai", null)).verifier).toBeNull();
+  });
+
+  test("survives a facade that throws", () => {
+    const broken: ModelFacade = {
+      current: () => {
+        throw new Error("no session");
+      },
+      resolve: () => {
+        throw new Error("no session");
+      },
+      family: (model) => String(model),
+    };
+    expect(modelFamilies(broken)).toEqual({ author: null, verifier: null });
+  });
+});
+
+describe("applyFamilyVeto", () => {
+  const verified = { ok: true, code: "verified", detail: "abc123" } as const;
+
+  test("rejects a passing receipt when both sides are the same family", () => {
+    // Regression: a /model switch mid-session must not silently keep the gate green.
+    const gate = applyFamilyVeto(verified, modelFamilies(facade("openai", "openai")));
+    expect(gate.ok).toBe(false);
+    expect(gate.code).toBe("same-family");
+  });
+
+  test("accepts a passing receipt across families", () => {
+    expect(applyFamilyVeto(verified, modelFamilies(facade("openai", "anthropic")))).toEqual(verified);
+  });
+
+  test("keeps the original failure when the receipt is already bad", () => {
+    const failed = { ok: false, code: "missing-receipt", detail: "not found" } as const;
+    expect(applyFamilyVeto(failed, modelFamilies(facade("openai", "openai")))).toEqual(failed);
+  });
+
+  test("does not claim independence when a lineage is unknown", () => {
+    expect(sameFamily(modelFamilies(facade(null, "anthropic")))).toBe(false);
+    expect(applyFamilyVeto(verified, modelFamilies(facade(null, "anthropic")))).toEqual(verified);
   });
 });
 
