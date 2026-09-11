@@ -13,6 +13,86 @@ const MAX_BLOCKS = 2;
 const MUTATING_TOOLS: Record<string, true> = { edit: true, write: true, apply_patch: true };
 const SECTION_RE = /^\[([^\]#]+)#[0-9A-Fa-f]{4}\]/gm;
 
+/** Generated or third-party directories: never where the author's own source lives. */
+const WALK_IGNORES: Record<string, true> = {
+  ".git": true,
+  ".hg": true,
+  ".svn": true,
+  ".obsidian": true,
+  "node_modules": true,
+  "vendor": true,
+  ".venv": true,
+  "venv": true,
+  "__pycache__": true,
+  ".pytest_cache": true,
+  ".mypy_cache": true,
+  ".ruff_cache": true,
+  "dist": true,
+  "build": true,
+  "out": true,
+  "coverage": true,
+  "target": true,
+  ".next": true,
+  ".nuxt": true,
+  ".cache": true,
+  ".turbo": true,
+  ".gradle": true,
+};
+
+type TreeScan = Map<string, number>;
+
+const RECEIPT_PREFIX = `${RECEIPT_DIR.replace(/\\/g, "/")}/`;
+
+/**
+ * Every file under `root` outside an ignored directory, mapped to its modification time.
+ * A directory is entered only when the dirent itself reports one, so a symlink cycle
+ * cannot hang the walk.
+ */
+export function scanTree(root: string): TreeScan {
+  const files: TreeScan = new Map();
+  const walk = (dir: string, prefix: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const name = String(entry.name);
+      const relative = prefix ? `${prefix}/${name}` : name;
+      if (entry.isDirectory()) {
+        if (WALK_IGNORES[name] !== true) walk(path.join(dir, name), relative);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      try {
+        files.set(relative, fs.statSync(path.join(dir, name)).mtimeMs);
+      } catch {
+        // Vanished between readdir and stat; the next scan reports it as deleted.
+      }
+    }
+  };
+  walk(root, "");
+  return files;
+}
+
+/** Paths changed between two scans, minus the ones a tool already declared. */
+export function escapedPaths(before: TreeScan, after: TreeScan, declared: Set<string>): string[] {
+  const changed = new Set<string>();
+  for (const [file, mtime] of after) {
+    if (before.get(file) !== mtime) changed.add(file);
+  }
+  for (const file of before.keys()) {
+    if (!after.has(file)) changed.add(file);
+  }
+  return [...changed].filter((file) => !file.startsWith(RECEIPT_PREFIX) && !declared.has(file)).sort();
+}
+
+/** A tool-supplied path as a forward-slash path relative to the session root. */
+export function relativeTo(cwd: string, target: string): string {
+  return path.relative(cwd, path.resolve(cwd, target)).replace(/\\/g, "/");
+}
+
 export type Armed = "off" | "on" | "once";
 
 export type Mutation = { seq: number; tool: string; path: string };
@@ -155,6 +235,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   let blocks = 0;
   let outcome = "none";
   let ownerSession: string | null = null;
+  let treeSnapshot: TreeScan | null = null;
 
   const baseline = (): void => {
     mutations = [];
@@ -162,6 +243,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     lastMutationAt = 0;
     lastVerifierAt = 0;
     blocks = 0;
+    treeSnapshot = null;
   };
 
   const applyMode = (mode: Armed): void => {
@@ -295,6 +377,11 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       // user's project. Arm resets the baseline anyway, so nothing is lost.
       if (armed === "off") return;
 
+      // The safety net for tools that write without naming the file they wrote. Taken on the
+      // first call of a cycle, and `tool_call` is pre-execution, so it predates whatever this
+      // call is about to do.
+      if (treeSnapshot === null) treeSnapshot = scanTree(ctx.cwd);
+
       const tool = String(event.toolName ?? "");
       if (tool === "task") {
         if (mentionsVerifier(event.input)) lastVerifierAt = Date.now();
@@ -328,6 +415,26 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   pi.on("session_stop", async (_event, ctx) => {
     try {
       if (armed === "off") return;
+
+      // Before the empty check: a change made through bash, eval, or lsp declares no mutation
+      // at all, and an empty list is exactly what this has to catch.
+      if (treeSnapshot !== null) {
+        const declared = new Set(
+          mutations
+            .map((mutation) => relativeTo(ctx.cwd, mutation.path))
+            .filter((file) => file !== "" && !file.startsWith("..")),
+        );
+        const escaped = escapedPaths(treeSnapshot, scanTree(ctx.cwd), declared);
+        treeSnapshot = null;
+        if (escaped.length > 0) {
+          seq += 1;
+          const at = Date.now();
+          for (const file of escaped) mutations.push({ seq, tool: "filesystem", path: file });
+          lastMutationAt = at;
+          writeState(ctx.cwd);
+        }
+      }
+
       if (mutations.length === 0) {
         // `once` stays armed until it has verified something. Disarming on an idle turn meant
         // arming and then talking silently turned the gate off before the first edit.

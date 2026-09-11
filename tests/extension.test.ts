@@ -111,6 +111,51 @@ describe("verdict extension lifecycle", () => {
     expect(currentState(cwd).paths).toEqual(["src/a.ts", "src/b.ts"]);
   });
 
+  test("catches a change made through bash, which declares no path", async () => {
+    // The whole reason the tree is scanned: a shell command names no file, so the gate is blind
+    // to it unless the filesystem is compared.
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+
+    await h.command("once");
+    await h.emit("tool_call", { toolName: "bash", input: { command: "sed -i s/a/b/ src/a.ts" } });
+    fs.writeFileSync(path.join(cwd, "src", "a.ts"), "changed by a shell command\n");
+
+    const reason = stopResult(await h.emit("session_stop"));
+    expect(reason).toContain("not verified");
+    expect(currentState(cwd).paths).toEqual(["src/a.ts"]);
+  });
+
+  test("a shell command that changed nothing does not block the stop", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+
+    await h.command("once");
+    await h.emit("tool_call", { toolName: "bash", input: { command: "ls" } });
+
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+  });
+
+  test("does not re-report a change the edit tool already declared", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+
+    await h.command("once");
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.writeFileSync(path.join(cwd, "src", "a.ts"), "written by the edit tool\n");
+    await h.emit("tool_call", verifierSpawn);
+    writeReceipt(cwd, currentRevision(cwd));
+
+    // Both observers see this file; the revision must list it once.
+    expect(
+      stopResult(await h.emit("session_stop")),
+    ).toBeUndefined();
+    expect(currentState(cwd).paths).toEqual(["src/a.ts"]);
+  });
+
   test("blocks a stop whose revision has no receipt", async () => {
     const cwd = makeWorkspace();
     const h = harness(cwd);

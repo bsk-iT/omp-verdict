@@ -1,13 +1,19 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   applyFamilyVeto,
   checkReceipt,
   computeRevision,
+  escapedPaths,
   extractMutationPaths,
   isReceiptPath,
   mentionsVerifier,
   modelFamilies,
+  relativeTo,
   sameFamily,
+  scanTree,
   type ModelFacade,
   type Mutation,
 } from "../extensions/verdict";
@@ -189,5 +195,55 @@ describe("checkReceipt", () => {
 
   test("rejects a receipt that omits the revision", () => {
     expect(checkReceipt({ verdict: "pass" }, gate).code).toBe("stale-receipt");
+  });
+});
+
+describe("escapedPaths", () => {
+  const scan = (entries: Record<string, number>): Map<string, number> => new Map(Object.entries(entries));
+
+  test("reports added, modified, and deleted files", () => {
+    const before = scan({ "src/a.ts": 1, "src/b.ts": 1, "src/gone.ts": 1 });
+    const after = scan({ "src/a.ts": 1, "src/b.ts": 2, "src/new.ts": 1 });
+    expect(escapedPaths(before, after, new Set())).toEqual(["src/b.ts", "src/gone.ts", "src/new.ts"]);
+  });
+
+  test("excludes what a mutating tool already declared", () => {
+    const before = scan({ "src/a.ts": 1 });
+    const after = scan({ "src/a.ts": 2 });
+    expect(escapedPaths(before, after, new Set(["src/a.ts"]))).toEqual([]);
+  });
+
+  test("never reports the gate's own artifacts", () => {
+    // The state file is rewritten on every mutation; without this it would block every cycle.
+    const before = scan({});
+    const after = scan({ ".omp/verdict/current.json": 1, ".omp/verdict/receipt.json": 1 });
+    expect(escapedPaths(before, after, new Set())).toEqual([]);
+  });
+});
+
+describe("scanTree", () => {
+  test("walks sources, skips generated directories, and does not follow links", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "verdict-scan-"));
+    fs.mkdirSync(path.join(root, "src"), { recursive: true });
+    fs.mkdirSync(path.join(root, "node_modules", "dep"), { recursive: true });
+    fs.writeFileSync(path.join(root, "src", "a.ts"), "a");
+    fs.writeFileSync(path.join(root, "node_modules", "dep", "index.js"), "b");
+    fs.writeFileSync(path.join(root, "README.md"), "c");
+    try {
+      fs.symlinkSync(root, path.join(root, "loop"));
+    } catch {
+      // Symlink creation can require elevation on Windows; the walk is written to not need it.
+    }
+
+    expect([...scanTree(root).keys()].sort()).toEqual(["README.md", "src/a.ts"]);
+  });
+});
+
+describe("relativeTo", () => {
+  test("normalises a tool-supplied path to the session's own form", () => {
+    // Declared paths and walked paths are compared as strings, so both sides must agree.
+    expect(relativeTo("/work/proj", "/work/proj/src/a.ts")).toBe("src/a.ts");
+    expect(relativeTo("/work/proj", "src\\a.ts")).toBe("src/a.ts");
+    expect(relativeTo("C:\\work\\proj", "C:\\work\\proj\\src\\a.ts")).toBe("src/a.ts");
   });
 });
