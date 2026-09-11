@@ -1,0 +1,120 @@
+import { describe, expect, test } from "bun:test";
+import {
+  checkReceipt,
+  computeRevision,
+  extractMutationPaths,
+  isReceiptPath,
+  mentionsVerifier,
+  type Mutation,
+} from "../extensions/verdict";
+
+const mutation = (seq: number, path: string): Mutation => ({ seq, tool: "edit", path });
+
+describe("computeRevision", () => {
+  test("is stable for the same change set", () => {
+    const set = [mutation(1, "src/a.ts"), mutation(2, "src/b.ts")];
+    expect(computeRevision(set)).toBe(computeRevision([...set]));
+  });
+
+  test("changes when a further edit lands", () => {
+    const before = computeRevision([mutation(1, "src/a.ts")]);
+    const after = computeRevision([mutation(1, "src/a.ts"), mutation(2, "src/a.ts")]);
+    expect(after).not.toBe(before);
+  });
+
+  test("changes when the same edit targets a different file", () => {
+    expect(computeRevision([mutation(1, "src/a.ts")])).not.toBe(computeRevision([mutation(1, "src/b.ts")]));
+  });
+
+  test("empty change set is the clean revision", () => {
+    expect(computeRevision([])).toHaveLength(16);
+  });
+});
+
+describe("extractMutationPaths", () => {
+  test("reads hashline section headers from an edit patch", () => {
+    const patch = "[src/a.ts#1A2B]\nPUT >$:\n+line\n\n[src/b.ts#00FF]\nREM\n";
+    expect(extractMutationPaths("edit", { input: patch })).toEqual(["src/a.ts", "src/b.ts"]);
+  });
+
+  test("falls back to a path argument when the patch carries no header", () => {
+    expect(extractMutationPaths("edit", { path: "src/a.ts" })).toEqual(["src/a.ts"]);
+  });
+
+  test("reads the write target", () => {
+    expect(extractMutationPaths("write", { path: ".omp/verdict/receipt.json" })).toEqual([
+      ".omp/verdict/receipt.json",
+    ]);
+  });
+
+  test("marks an unreadable payload instead of guessing", () => {
+    expect(extractMutationPaths("write", {})).toEqual(["<unknown>"]);
+  });
+});
+
+describe("isReceiptPath", () => {
+  test("matches the receipt on every separator style", () => {
+    expect(isReceiptPath(".omp/verdict/receipt.json")).toBe(true);
+    expect(isReceiptPath(".omp\\verdict\\receipt.json")).toBe(true);
+    expect(isReceiptPath("C:/repo/.omp/verdict/receipt.json")).toBe(true);
+  });
+
+  test("leaves ordinary workspace files alone", () => {
+    expect(isReceiptPath("src/verdict.ts")).toBe(false);
+    expect(isReceiptPath(".omp/config.yml")).toBe(false);
+  });
+});
+
+describe("mentionsVerifier", () => {
+  test("finds the verifier in a batch spawn", () => {
+    expect(mentionsVerifier({ tasks: [{ agent: "scout" }, { agent: "verifier" }] })).toBe(true);
+  });
+
+  test("finds the verifier in a flat spawn", () => {
+    expect(mentionsVerifier({ agent: "verifier" })).toBe(true);
+  });
+
+  test("ignores spawns of other agents", () => {
+    expect(mentionsVerifier({ tasks: [{ agent: "scout" }] })).toBe(false);
+    expect(mentionsVerifier({})).toBe(false);
+  });
+});
+
+describe("checkReceipt", () => {
+  const gate = { revision: "abc123", lastMutationAt: 1_000, lastVerifierAt: 2_000 };
+  const good = { revision: "abc123", verdict: "pass", checks: ["bun test: 8 pass"], at: 2_500 };
+
+  test("accepts a fresh passing receipt", () => {
+    expect(checkReceipt(good, gate)).toEqual({ ok: true, code: "verified", detail: "abc123" });
+  });
+
+  test("accepts an ISO timestamp", () => {
+    const receipt = { ...good, at: new Date(2_500).toISOString() };
+    expect(checkReceipt(receipt, gate).ok).toBe(true);
+  });
+
+  test("rejects a missing receipt", () => {
+    expect(checkReceipt(null, gate).code).toBe("missing-receipt");
+  });
+
+  test("rejects a receipt for another revision", () => {
+    expect(checkReceipt({ ...good, revision: "deadbeef" }, gate).code).toBe("stale-receipt");
+  });
+
+  test("rejects a failing verdict", () => {
+    expect(checkReceipt({ ...good, verdict: "fail" }, gate).code).toBe("verdict-not-pass");
+  });
+
+  test("rejects a receipt older than the last change", () => {
+    expect(checkReceipt({ ...good, at: 500 }, gate).code).toBe("stale-timestamp");
+    expect(checkReceipt({ ...good, at: "not-a-date" }, gate).code).toBe("stale-timestamp");
+  });
+
+  test("rejects when no verifier ran after the last change", () => {
+    expect(checkReceipt(good, { ...gate, lastVerifierAt: 900 }).code).toBe("verifier-before-change");
+  });
+
+  test("rejects a receipt that omits the revision", () => {
+    expect(checkReceipt({ verdict: "pass", at: 2_500 }, gate).code).toBe("stale-receipt");
+  });
+});

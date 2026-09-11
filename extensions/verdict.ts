@@ -1,0 +1,299 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+const ENTRY_TYPE = "bsk.verdict";
+const RECEIPT_DIR = path.join(".omp", "verdict");
+const RECEIPT_FILE = "receipt.json";
+const VERIFIER_AGENT = "verifier";
+const VERIFIER_ROLE = "@verifier";
+const MAX_BLOCKS = 2;
+const MUTATING_TOOLS: Record<string, true> = { edit: true, write: true, apply_patch: true };
+const SECTION_RE = /^\[([^\]#]+)#[0-9A-Fa-f]{4}\]/gm;
+
+export type Armed = "off" | "on" | "once";
+
+export type Mutation = { seq: number; tool: string; path: string };
+
+export type Receipt = {
+  revision?: unknown;
+  verdict?: unknown;
+  checks?: unknown;
+  at?: unknown;
+};
+
+export type GateContext = {
+  revision: string;
+  lastMutationAt: number;
+  lastVerifierAt: number;
+};
+
+export type GateResult = { ok: boolean; code: string; detail: string };
+
+export function computeRevision(mutations: readonly Mutation[]): string {
+  const body = mutations.map((m) => `${m.seq}\t${m.tool}\t${m.path}`).join("\n");
+  return createHash("sha256").update(body).digest("hex").slice(0, 16);
+}
+
+export function extractMutationPaths(tool: string, input: unknown): string[] {
+  const args = (input ?? {}) as Record<string, unknown>;
+  if (tool === "edit" || tool === "apply_patch") {
+    const patch = typeof args.input === "string" ? args.input : "";
+    const paths = [...patch.matchAll(SECTION_RE)].map((match) => match[1]);
+    if (paths.length > 0) return paths;
+    return typeof args.path === "string" ? [args.path] : ["<unknown>"];
+  }
+  if (tool === "write") {
+    return typeof args.path === "string" ? [args.path] : ["<unknown>"];
+  }
+  return ["<unknown>"];
+}
+
+export function isReceiptPath(target: string): boolean {
+  const normalized = target.replace(/\\/g, "/").toLowerCase();
+  return normalized.includes("/.omp/verdict/") || normalized.startsWith(".omp/verdict/");
+}
+
+export function mentionsVerifier(input: unknown): boolean {
+  const args = (input ?? {}) as Record<string, unknown>;
+  if (args.agent === VERIFIER_AGENT) return true;
+  if (!Array.isArray(args.tasks)) return false;
+  return args.tasks.some((item) => ((item ?? {}) as Record<string, unknown>).agent === VERIFIER_AGENT);
+}
+
+export function checkReceipt(receipt: Receipt | null, gate: GateContext): GateResult {
+  if (!receipt) {
+    return { ok: false, code: "missing-receipt", detail: `${RECEIPT_DIR}/${RECEIPT_FILE} not found` };
+  }
+  if (receipt.revision !== gate.revision) {
+    return {
+      ok: false,
+      code: "stale-receipt",
+      detail: `receipt covers revision ${String(receipt.revision ?? "<none>")}, current revision is ${gate.revision}`,
+    };
+  }
+  if (receipt.verdict !== "pass") {
+    return { ok: false, code: "verdict-not-pass", detail: `verdict is "${String(receipt.verdict ?? "<none>")}"` };
+  }
+  if (!(gate.lastVerifierAt > gate.lastMutationAt)) {
+    return { ok: false, code: "verifier-before-change", detail: "no verifier run after the last change" };
+  }
+  const rawStamp = receipt.at;
+  const stamp =
+    typeof rawStamp === "number" && Number.isFinite(rawStamp)
+      ? rawStamp
+      : typeof rawStamp === "string"
+        ? Date.parse(rawStamp)
+        : Number.NaN;
+  if (!Number.isFinite(stamp) || stamp < gate.lastMutationAt) {
+    return { ok: false, code: "stale-timestamp", detail: "receipt timestamp precedes the last change" };
+  }
+  return { ok: true, code: "verified", detail: gate.revision };
+}
+
+export default function verdictExtension(pi: ExtensionAPI): void {
+  let armed: Armed = "off";
+  let mutations: Mutation[] = [];
+  let seq = 0;
+  let lastMutationAt = 0;
+  let lastVerifierAt = 0;
+  let blocks = 0;
+  let outcome = "none";
+
+  const baseline = (): void => {
+    mutations = [];
+    seq = 0;
+    lastMutationAt = 0;
+    lastVerifierAt = 0;
+    blocks = 0;
+  };
+
+  const applyMode = (mode: Armed): void => {
+    armed = mode;
+    baseline();
+    outcome = mode === "off" ? "none" : "armed";
+    pi.appendEntry(ENTRY_TYPE, { mode });
+  };
+
+  const readReceipt = (cwd: string): Receipt | null => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(cwd, RECEIPT_DIR, RECEIPT_FILE), "utf8")) as Receipt;
+    } catch {
+      return null;
+    }
+  };
+
+  const evaluate = (cwd: string): GateResult =>
+    checkReceipt(readReceipt(cwd), {
+      revision: computeRevision(mutations),
+      lastMutationAt,
+      lastVerifierAt,
+    });
+
+  pi.registerCommand("verdict", {
+    description: "Runtime verification gate: on, once, off, reset, status",
+    handler: async (args, ctx) => {
+      const command = String(args || "").trim().toLowerCase().split(/\s+/)[0] || "status";
+
+      if (command === "off") {
+        applyMode("off");
+        ctx.ui.setStatus("verdict", "");
+        ctx.ui.notify("Verdict: off.", "info");
+        return;
+      }
+
+      if (command === "on" || command === "once") {
+        let authorFamily: string | null = null;
+        let verifierFamily: string | null = null;
+        try {
+          const author = ctx.models.current();
+          const verifier = ctx.models.resolve(VERIFIER_ROLE);
+          authorFamily = author ? ctx.models.family(author) : null;
+          verifierFamily = verifier ? ctx.models.family(verifier) : null;
+        } catch (error) {
+          pi.logger.warn("[verdict] model family resolution failed", error);
+        }
+
+        if (!verifierFamily) {
+          ctx.ui.notify(
+            `Verdict: cannot resolve ${VERIFIER_ROLE}. Add it to modelRoles in ~/.omp/agent/config.yml and install agents/verifier.md.`,
+            "info",
+          );
+          return;
+        }
+        if (authorFamily && authorFamily === verifierFamily) {
+          ctx.ui.notify(
+            `Verdict: author and ${VERIFIER_ROLE} share a model family. Point the role at another vendor.`,
+            "info",
+          );
+          return;
+        }
+
+        applyMode(command);
+        ctx.ui.setStatus("verdict", `[verdict:${command}]`);
+        ctx.ui.notify(
+          `Verdict armed (${command}). Changes get a revision; the session settles as verified only when a receipt matches it.`,
+          "info",
+        );
+        return;
+      }
+
+      if (command === "reset") {
+        baseline();
+        ctx.ui.notify("Verdict: revision baseline cleared.", "info");
+        return;
+      }
+
+      if (command !== "status") {
+        ctx.ui.notify(`Verdict: unknown argument "${command}". Use on, once, off, reset, or status.`, "info");
+        return;
+      }
+
+      const gate = armed === "off" ? null : evaluate(ctx.cwd);
+      ctx.ui.notify(
+        [
+          `Verdict: ${armed}`,
+          `revision: ${mutations.length === 0 ? "<clean>" : computeRevision(mutations)}`,
+          `changes: ${mutations.length}`,
+          `blocks: ${blocks}/${MAX_BLOCKS}`,
+          `outcome: ${outcome}`,
+          `gate: ${gate ? (gate.ok ? "satisfied" : gate.code) : "inactive"}`,
+        ].join("\n"),
+        "info",
+      );
+    },
+  });
+
+  pi.on("tool_call", async (event) => {
+    try {
+      const tool = String(event.toolName ?? "");
+      if (tool === "task") {
+        if (mentionsVerifier(event.input)) lastVerifierAt = Date.now();
+        return;
+      }
+      if (MUTATING_TOOLS[tool] !== true) return;
+
+      const touched = extractMutationPaths(tool, event.input).filter((target) => !isReceiptPath(target));
+      if (touched.length === 0) return;
+
+      seq += 1;
+      const at = Date.now();
+      for (const target of touched) mutations.push({ seq, tool, path: target });
+      lastMutationAt = at;
+    } catch (error) {
+      pi.logger.warn("[verdict] mutation observation failed", error);
+    }
+  });
+
+  pi.on("session_stop", async (_event, ctx) => {
+    try {
+      if (armed === "off") return;
+      if (mutations.length === 0) {
+        outcome = "clean";
+        if (armed === "once") applyMode("off");
+        return;
+      }
+
+      const revision = computeRevision(mutations);
+      const gate = evaluate(ctx.cwd);
+      if (gate.ok) {
+        outcome = "verified";
+        if (armed === "once") applyMode("off");
+        return;
+      }
+      if (blocks >= MAX_BLOCKS) {
+        outcome = `unverified:${gate.code}`;
+        return;
+      }
+
+      blocks += 1;
+      outcome = `blocked:${gate.code}`;
+      return {
+        decision: "block" as const,
+        reason: [
+          `Revision ${revision} is not verified yet (${gate.detail}).`,
+          `Spawn the ${VERIFIER_AGENT} subagent for this revision:`,
+          `  context: "Verify revision ${revision} against its goal."`,
+          `  tasks: [{ agent: "${VERIFIER_AGENT}", task: "<goal> — revision ${revision}" }]`,
+          `It runs the real checks and writes ${RECEIPT_DIR}/${RECEIPT_FILE} with that exact revision.`,
+          `Then write your summary and finish the turn.`,
+        ].join("\n"),
+      };
+    } catch (error) {
+      pi.logger.warn("[verdict] gate evaluation failed", error);
+    }
+  });
+
+  pi.on("session_start", async (_event, ctx) => {
+    try {
+      const branch = ctx.sessionManager.getBranch();
+      for (let index = branch.length - 1; index >= 0; index -= 1) {
+        const entry = branch[index] as { type?: unknown; customType?: unknown; data?: { mode?: unknown } };
+        if (entry?.type !== "custom" || entry?.customType !== ENTRY_TYPE) continue;
+        const mode = entry.data?.mode;
+        if (mode === "on" || mode === "once" || mode === "off") armed = mode;
+        break;
+      }
+      ctx.ui.setStatus("verdict", armed === "off" ? "" : `[verdict:${armed}]`);
+      if (armed !== "off") ctx.ui.notify(`Verdict restored: ${armed}.`, "info");
+    } catch (error) {
+      pi.logger.warn("[verdict] restore failed", error);
+    }
+  });
+
+  pi.on("before_agent_start", async (event) => {
+    if (armed === "off") return;
+    const revision = mutations.length === 0 ? "<clean>" : computeRevision(mutations);
+    const protocol = [
+      `VERDICT GATE ACTIVE (${armed}). Revision: ${revision}.`,
+      `Before ending a turn that changed files, verify the change:`,
+      `1. Spawn the ${VERIFIER_AGENT} subagent with the goal and the revision string above.`,
+      `2. It runs the real checks and writes ${RECEIPT_DIR}/${RECEIPT_FILE}.`,
+      `3. Then summarize and finish.`,
+      `The runtime recomputes the revision from your tool calls and reads the receipt; a mismatch returns a blocked stop naming the next action.`,
+    ].join("\n");
+    const base = event?.systemPrompt ? `${event.systemPrompt}\n\n` : "";
+    return { systemPrompt: `${base}${protocol}` };
+  });
+}
