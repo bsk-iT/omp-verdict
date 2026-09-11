@@ -41,6 +41,12 @@ export type ModelFacade = {
 
 export type ModelFamilies = { author: string | null; verifier: string | null };
 
+/** Tool arguments and session entries arrive as untrusted JSON, so every read narrows first. */
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+const text = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+
 /** Resolve both lineages; the model may change mid-session, so this is read at every gate evaluation. */
 export function modelFamilies(models: ModelFacade): ModelFamilies {
   try {
@@ -76,17 +82,17 @@ export function computeRevision(mutations: readonly Mutation[]): string {
 }
 
 export function extractMutationPaths(tool: string, input: unknown): string[] {
-  const args = (input ?? {}) as Record<string, unknown>;
+  if (MUTATING_TOOLS[tool] !== true) return ["<unknown>"];
+  const args = record(input);
+  if (!args) return ["<unknown>"];
+  const pathArg = text(args.path);
+
   if (tool === "edit" || tool === "apply_patch") {
-    const patch = typeof args.input === "string" ? args.input : "";
+    const patch = text(args.input) ?? "";
     const paths = [...patch.matchAll(SECTION_RE)].map((match) => match[1]);
     if (paths.length > 0) return paths;
-    return typeof args.path === "string" ? [args.path] : ["<unknown>"];
   }
-  if (tool === "write") {
-    return typeof args.path === "string" ? [args.path] : ["<unknown>"];
-  }
-  return ["<unknown>"];
+  return pathArg ? [pathArg] : ["<unknown>"];
 }
 
 export function isReceiptPath(target: string): boolean {
@@ -95,10 +101,10 @@ export function isReceiptPath(target: string): boolean {
 }
 
 export function mentionsVerifier(input: unknown): boolean {
-  const args = (input ?? {}) as Record<string, unknown>;
-  if (args.agent === VERIFIER_AGENT) return true;
-  if (!Array.isArray(args.tasks)) return false;
-  return args.tasks.some((item) => ((item ?? {}) as Record<string, unknown>).agent === VERIFIER_AGENT);
+  const args = record(input);
+  if (!args) return false;
+  if (text(args.agent) === VERIFIER_AGENT) return true;
+  return list(args.tasks).some((item) => text(record(item)?.agent) === VERIFIER_AGENT);
 }
 
 export function checkReceipt(receipt: Receipt | null, gate: GateContext): GateResult {
@@ -115,7 +121,9 @@ export function checkReceipt(receipt: Receipt | null, gate: GateContext): GateRe
   if (receipt.verdict !== "pass") {
     return { ok: false, code: "verdict-not-pass", detail: `verdict is "${String(receipt.verdict ?? "<none>")}"` };
   }
-  if (!(gate.lastVerifierAt > gate.lastMutationAt)) {
+  // Inclusive: both stamps are wall-clock milliseconds, and the revision hash is the real
+  // binding. A strict `>` false-blocks whenever the two land in the same millisecond.
+  if (gate.lastVerifierAt < gate.lastMutationAt) {
     return { ok: false, code: "verifier-before-change", detail: "no verifier run after the last change" };
   }
   // The file's own mtime, not a model-written field: the datum comes from the filesystem.
@@ -138,7 +146,6 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   let blocks = 0;
   let outcome = "none";
   let ownerSession: string | null = null;
-  let workspace: string | null = null;
 
   const baseline = (): void => {
     mutations = [];
@@ -158,7 +165,9 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   const readReceipt = (cwd: string): { receipt: Receipt; mtime: number } | null => {
     const target = path.join(cwd, RECEIPT_DIR, RECEIPT_FILE);
     try {
-      return { receipt: JSON.parse(fs.readFileSync(target, "utf8")) as Receipt, mtime: fs.statSync(target).mtimeMs };
+      const parsed = record(JSON.parse(fs.readFileSync(target, "utf8")));
+      if (!parsed) return null;
+      return { receipt: parsed, mtime: fs.statSync(target).mtimeMs };
     } catch {
       return null;
     }
@@ -174,7 +183,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         path.join(dir, STATE_FILE),
         `${JSON.stringify(
           {
-            revision: mutations.length === 0 ? "clean" : computeRevision(mutations),
+            revision: computeRevision(mutations),
             changes: mutations.length,
             updatedAt: new Date().toISOString(),
           },
@@ -232,7 +241,6 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         }
 
         applyMode(command);
-        workspace = ctx.cwd;
         ownerSession = ctx.sessionManager.getSessionId();
         writeState(ctx.cwd);
         ctx.ui.setStatus("verdict", `[verdict:${command}]`);
@@ -271,6 +279,10 @@ export default function verdictExtension(pi: ExtensionAPI): void {
 
   pi.on("tool_call", async (event, ctx) => {
     try {
+      // Disarmed means disarmed: no observation, no state file, no directory created in the
+      // user's project. Arm resets the baseline anyway, so nothing is lost.
+      if (armed === "off") return;
+
       const tool = String(event.toolName ?? "");
       if (tool === "task") {
         if (mentionsVerifier(event.input)) lastVerifierAt = Date.now();
@@ -281,7 +293,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       const targeted = extractMutationPaths(tool, event.input);
       // Only the verifier writes the receipt. In the owning session, refuse instead of
       // letting the author edit or delete the artifact it is being judged by.
-      if (armed !== "off" && ownerSession && ctx.sessionManager.getSessionId() === ownerSession) {
+      if (ownerSession && ctx.sessionManager.getSessionId() === ownerSession) {
         const forbidden = targeted.find((target) => isReceiptPath(target));
         if (forbidden) {
           return { block: true, reason: `${RECEIPT_DIR}/ is written by the ${VERIFIER_AGENT} subagent, not by this session` };
@@ -305,8 +317,10 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     try {
       if (armed === "off") return;
       if (mutations.length === 0) {
+        // `once` stays armed until it has verified something. Disarming on an idle turn meant
+        // arming and then talking silently turned the gate off before the first edit.
         outcome = "clean";
-        if (armed === "once") applyMode("off");
+        blocks = 0;
         return;
       }
 
@@ -314,7 +328,10 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       const gate = evaluate(ctx);
       if (gate.ok) {
         outcome = "verified";
+        // The budget belongs to one unverified revision, not to the session's lifetime.
+        // Without this the gate silently stopped enforcing after two blocks ever.
         if (armed === "once") applyMode("off");
+        else baseline();
         return;
       }
       if (blocks >= MAX_BLOCKS) {
@@ -343,9 +360,9 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       ownerSession = ctx.sessionManager.getSessionId();
       const branch = ctx.sessionManager.getBranch();
       for (let index = branch.length - 1; index >= 0; index -= 1) {
-        const entry = branch[index] as { type?: unknown; customType?: unknown; data?: { mode?: unknown } };
-        if (entry?.type !== "custom" || entry?.customType !== ENTRY_TYPE) continue;
-        const mode = entry.data?.mode;
+        const entry = record(branch[index]);
+        if (!entry || text(entry.type) !== "custom" || text(entry.customType) !== ENTRY_TYPE) continue;
+        const mode = text(record(entry.data)?.mode);
         if (mode === "on" || mode === "once" || mode === "off") armed = mode;
         break;
       }
