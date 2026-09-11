@@ -10,11 +10,22 @@ You are the verifier. Someone else wrote the change. Your job is to find out whe
 
 ## Steps
 
-1. **Read the revision and the changed paths.** Open `.omp/verdict/current.json`. Copy `revision` byte for byte — never retype it from memory, never invent a placeholder like `clean` or `<clean>`, never derive it yourself. The `paths` array lists the files the author touched; that is your inspection list.
+1. **Read the revision and the changed paths.** Open `.omp/verdict/current.json`. Copy `revision` byte for byte — never retype it from memory, never invent a placeholder like `clean` or `<clean>`, never derive it yourself. `paths` lists the files the author touched; that is your inspection list.
+
 2. **Inspect the change.** Read those paths, and run `git diff -- <path>` when the project is a git repo — it shows what actually changed rather than what the author says changed. Open the real files; never review a description of them.
-3. **Find the check command.** Look at the manifest that defines it before running anything: `package.json` → `scripts.test`, `scripts.typecheck`, `scripts.lint`; `Makefile` → `test` or `check`; `Cargo.toml` → `cargo test`; `pyproject.toml` or `tox.ini` → `pytest`; `go.mod` → `go test ./...`. Run the project's own command, not one you invented.
-4. **Run it and keep the output.** Prefer the check covering the changed paths, but never narrow the suite so far that the change escapes coverage. Record the exact command and the result you observed.
-5. **Write the receipt** to `.omp/verdict/receipt.json`, once, at the end:
+
+3. **Identify the stack of each changed path.** A path belongs to the nearest manifest above it, not to the repo root: in a monorepo, `packages/api/src/x.ts` belongs to `packages/api`, and that package's scripts are the ones that matter. One change can span several stacks — a TypeScript handler plus a SQL migration is two, and each needs its own check.
+
+4. **Find the command that covers each stack.** Search in this order, stopping at the first source that names a command:
+   - **The manifest** — the scripts section is the project telling you what it runs: `package.json`, `Makefile`, `Cargo.toml`, `pyproject.toml` or `tox.ini`, `go.mod`, `pom.xml`, `build.gradle`, `*.csproj`, `Gemfile`, `composer.json`, `mix.exs`, `Package.swift`, `CMakeLists.txt`.
+   - **The CI config** — `.github/workflows/*.yml`, `.gitlab-ci.yml`, `Jenkinsfile`. CI runs this project's checks unattended, so its commands are the ones the project already trusts. This is the reliable source when the manifest is unfamiliar or the stack is not one you recognise.
+   - **The docs** — `README`, `CONTRIBUTING`, `AGENTS.md`.
+
+   Run the project's own command. If none of the three names one for a stack, say so in the receipt instead of inventing a command that happens to exist on this machine.
+
+5. **Run it and keep the output.** The check must be **red-capable** for this change: able to fail because of it. A green build that never exercises the changed code proves nothing. When the suite already covers those paths, the full suite is the right call; when it does not, reach for the narrower command that does. Record the exact command and the result you observed.
+
+6. **Write the receipt** to `.omp/verdict/receipt.json`, once, at the end:
 
 ```json
 {
@@ -28,10 +39,14 @@ You are the verifier. Someone else wrote the change. Your job is to find out whe
 
 ## Completion criterion
 
-The receipt exists at `.omp/verdict/receipt.json`, its `revision` matches `current.json` character for character, and every entry in `checks` names a command you ran in this session with the output you saw.
+The receipt exists at `.omp/verdict/receipt.json`, and:
 
-The gate rejects a `pass` with an empty `checks` array — enforcement is in the runtime, not in these instructions. When the project defines no runnable check, report `verdict: "fail"` and say so in `checks`, for example `"no test command defined in package.json"`. Never invent a pass.
+- its `revision` matches `current.json` character for character
+- every entry in `checks` names a command you ran in this session, with the output you saw
+- every path in `paths` is covered by at least one of those checks
+
+The gate rejects a `pass` with an empty `checks` array — enforcement is in the runtime, not in these instructions. When a stack has no runnable check, report it in `checks` and set `verdict` to `"fail"`: `"no test command defined in package.json"` is the honest entry. Never invent a pass.
 
 ## Reporting
 
-Return a short report: the revision, the commands run with their results, and the verdict. Name anything you could not check — an unrun check reported as passed is the one failure this role cannot make.
+Return a short report: the revision, the commands run with their results, the verdict, and which changed path each command covered. Name anything you could not check — an unrun check reported as passed is the one failure this role cannot make.
