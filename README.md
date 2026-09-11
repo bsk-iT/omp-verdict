@@ -85,22 +85,71 @@ A sessão dona não pode escrever, editar nem apagar nada sob `.omp/verdict/` �
 
 ## Medição
 
-Duas execuções reais num repo de teste com um bug de uma linha, sessão em `gpt-5.6-luna`, verificador em `claude-opus-5:medium`:
+```bash
+bun scripts/measure.ts              # relatório legível
+bun scripts/measure.ts --json       # dados brutos
+bun scripts/measure.ts --cwd bsk    # filtra por projeto
+```
 
-| Métrica | Antes das correções | Depois |
-|---|---|---|
-| Spawns de verifier | 3 | 1 |
-| Bloqueios do portão | múltiplos | 0 |
-| Placeholder copiado pelo modelo | `"revision": "clean"` | nenhum |
-| Timestamp inventado pelo modelo | `00:00:00Z` | campo removido |
+Lê os transcripts que o OMP já escreve em `~/.omp/agent/sessions/`. `/verdict status` é diagnóstico ao vivo de uma sessão; este script lê o histórico — é o instrumento que responde "o portão se paga".
 
-A primeira execução expôs os dois defeitos: o protocolo injetava um placeholder (`<clean>`) antes do primeiro edit, e o modelo o copiava literalmente; e o verificador inventava o timestamp. O portão rejeitou ambos os receipts falsos — o mecanismo funcionava, o custo é que não. Depois das correções o dado de controle vem do filesystem e o agente cumpre o protocolo sem bloqueio.
+**Blocos são contados pelo shape**, não por texto: um `session_stop` bloqueado vira `custom_message` com `customType: "session-stop-continuation"`. Casar string daria falso positivo, porque o protocolo e qualquer nota *sobre* o portão contêm as mesmas palavras.
+
+### Execuções reais
+
+Duas sessões armadas, um repo de teste com bug de uma linha (`gpt-5.6-luna` autor, `claude-opus-5:medium` verificador):
+
+| Sessão | Modo | Spawns de verifier | Bloqueios | Resultado |
+|---|---|---|---|---|
+| `12-41-43` | `on` | 3 | 2 | verified |
+| `12-49-37` | `once` | 1 | 0 | verified |
+
+`2.00 verifier spawns por sessão verificada` — a primeira execução é a que infla. A segunda, depois das correções, fez em uma passada.
+
+### Distribuição de duração de subagente
+
+Mesma varredura, 66 execuções reais:
+
+| | |
+|---|---|
+| p50 | 3,9 min |
+| p90 | 9,2 min |
+| p95 | 10,1 min |
+| máx | 20,6 min |
+
+> [!warning] A armadilha do estacionamento
+> O JSONL continua escrevendo por **7 min** depois do agente fazer `yield`: o runtime arma `task.agentIdleTtlMs` (420 000 ms) e anexa um `session_exit` ao estacionar. São 62 de 66 runs neste histórico.
+>
+> Contar esse rabo infla toda duração em exatamente 7 min — e faria qualquer watchdog baseado em timestamp disparar sobre um agente **estacionado**, que é estado normal, não travamento.
+>
+> O script mede até o `yield`, não até o último timestamp.
+
+O que um `task.maxRuntimeMs` mataria:
+
+| Cap | Execuções abortadas |
+|---|---|
+| 10 min | 4/66 (6,1%) |
+| 15 min | 2/66 (3,0%) |
+| 20 min | 1/66 (1,5%) |
+| **30 min** | **0/66** |
+| 45 min | 0/66 |
+
+**Não configure abaixo de 15 min.** `30 min` é rede de segurança que nunca disparou em 66 execuções.
+
+O cap **não substitui** um watchdog: ele aborta o spawn (estado `aborted`, sessão descartada, terminal) e não avisa antes. O watchdog avisaria cedo e nomearia o job; o cap apenas limita o pior caso.
+
+### Não há evidência de travamento
+
+Varredura das mesmas 92 sessões: **0** `task` resultados mencionando `aborted`, **0** mencionando falha, **0** retries, **0** descartes. As lacunas internas que pareciam travamento são o estacionamento acima.
+
+Um watchdog aqui seria construído contra um problema que ainda não se manifestou.
 
 ## Arquivos
 
 ```
 extensions/verdict.ts   runtime: observação, revision, portão, toggle
 agents/verifier.md      subagente de verificação
+scripts/measure.ts      scanner de transcripts (medição)
 tests/verdict.test.ts   testes das funções puras
 deploy.ps1              instala em ~/.omp/agent/
 ```
