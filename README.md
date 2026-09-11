@@ -51,24 +51,29 @@ Desligado, o custo de contexto é **zero** — nenhum protocolo é injetado.
 
 ## Receipt
 
+O runtime publica `revision` e `changes` em `.omp/verdict/current.json` a cada mudança. O verificador **lê** esse arquivo e copia o valor — nenhum dado de controle viaja por prompt.
+
 ```json
 {
   "revision": "9f2c1ab4de770315",
   "verdict": "pass",
-  "checks": ["bun test: 42 pass"],
-  "at": "2026-09-11T12:00:00.000Z"
+  "checks": ["bun test: 42 pass"]
 }
 ```
 
-O runtime aceita quando **todas** valem:
+Não existe campo de timestamp. O runtime usa o **mtime do próprio arquivo**, não um valor que o modelo escreveu.
+
+O portão aceita quando **todas** valem:
 
 - a revision bate com a calculada a partir das chamadas de ferramenta observadas
 - `verdict` é `"pass"`
 - um spawn de `verifier` foi observado **depois** da última mudança
-- o `at` do receipt é posterior à última mudança
+- o mtime do receipt é posterior à última mudança
 - autor e verificador **não** pertencem à mesma família de modelo
 
 A última é reavaliada a cada encerramento, não só ao armar: trocar de modelo no meio da sessão (`/model`, `prewalk`, `plan-yolo`) força a checagem a refazer o cálculo em vez de confiar no que valia no início.
+
+A sessão dona não pode escrever, editar nem apagar nada sob `.omp/verdict/` — só o subagente verificador pode.
 
 ## Limites conhecidos
 
@@ -77,6 +82,19 @@ A última é reavaliada a cada encerramento, não só ao armar: trocar de modelo
 - **Verificação fraca** — se o verificador escrever `pass` sem rodar nada, o portão passa. `checks[]` fica para auditoria humana.
 - **Família desconhecida não bloqueia.** Se o OMP não resolver a família de um dos dois lados, o veto não se aplica — os outros quatro fatos continuam valendo.
 - Sem mudança de arquivo, não há o que verificar: conversa e pesquisa encerram em silêncio.
+
+## Medição
+
+Duas execuções reais num repo de teste com um bug de uma linha, sessão em `gpt-5.6-luna`, verificador em `claude-opus-5:medium`:
+
+| Métrica | Antes das correções | Depois |
+|---|---|---|
+| Spawns de verifier | 3 | 1 |
+| Bloqueios do portão | múltiplos | 0 |
+| Placeholder copiado pelo modelo | `"revision": "clean"` | nenhum |
+| Timestamp inventado pelo modelo | `00:00:00Z` | campo removido |
+
+A primeira execução expôs os dois defeitos: o protocolo injetava um placeholder (`<clean>`) antes do primeiro edit, e o modelo o copiava literalmente; e o verificador inventava o timestamp. O portão rejeitou ambos os receipts falsos — o mecanismo funcionava, o custo é que não. Depois das correções o dado de controle vem do filesystem e o agente cumpre o protocolo sem bloqueio.
 
 ## Arquivos
 

@@ -140,16 +140,16 @@ describe("applyFamilyVeto", () => {
 });
 
 describe("checkReceipt", () => {
-  const gate = { revision: "abc123", lastMutationAt: 1_000, lastVerifierAt: 2_000 };
-  const good = { revision: "abc123", verdict: "pass", checks: ["bun test: 8 pass"], at: 2_500 };
+  const gate = { revision: "abc123", lastMutationAt: 1_000, lastVerifierAt: 2_000, receiptMtime: 2_500 };
+  const good = { revision: "abc123", verdict: "pass", checks: ["bun test: 8 pass"] };
 
   test("accepts a fresh passing receipt", () => {
     expect(checkReceipt(good, gate)).toEqual({ ok: true, code: "verified", detail: "abc123" });
   });
 
-  test("accepts an ISO timestamp", () => {
-    const receipt = { ...good, at: new Date(2_500).toISOString() };
-    expect(checkReceipt(receipt, gate).ok).toBe(true);
+  test("accepts a receipt that carries no timestamp field", () => {
+    // Regression: a model-invented `at` field once failed the gate for the wrong reason.
+    expect(checkReceipt(good, gate).ok).toBe(true);
   });
 
   test("rejects a missing receipt", () => {
@@ -160,13 +160,21 @@ describe("checkReceipt", () => {
     expect(checkReceipt({ ...good, revision: "deadbeef" }, gate).code).toBe("stale-receipt");
   });
 
+  test("rejects the placeholder a careless verifier copies", () => {
+    // The protocol used to hand out "<clean>" before the first edit; a receipt echoing it is stale.
+    expect(checkReceipt({ ...good, revision: "clean" }, gate).code).toBe("stale-receipt");
+  });
+
   test("rejects a failing verdict", () => {
     expect(checkReceipt({ ...good, verdict: "fail" }, gate).code).toBe("verdict-not-pass");
   });
 
-  test("rejects a receipt older than the last change", () => {
-    expect(checkReceipt({ ...good, at: 500 }, gate).code).toBe("stale-timestamp");
-    expect(checkReceipt({ ...good, at: "not-a-date" }, gate).code).toBe("stale-timestamp");
+  test("rejects a receipt file older than the last change", () => {
+    expect(checkReceipt(good, { ...gate, receiptMtime: 500 }).code).toBe("receipt-predates-change");
+  });
+
+  test("treats a missing receipt file as too old", () => {
+    expect(checkReceipt(good, { ...gate, receiptMtime: 0 }).code).toBe("receipt-predates-change");
   });
 
   test("rejects when no verifier ran after the last change", () => {
@@ -174,6 +182,6 @@ describe("checkReceipt", () => {
   });
 
   test("rejects a receipt that omits the revision", () => {
-    expect(checkReceipt({ verdict: "pass", at: 2_500 }, gate).code).toBe("stale-receipt");
+    expect(checkReceipt({ verdict: "pass" }, gate).code).toBe("stale-receipt");
   });
 });
