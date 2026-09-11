@@ -121,6 +121,15 @@ export function checkReceipt(receipt: Receipt | null, gate: GateContext): GateRe
   if (receipt.verdict !== "pass") {
     return { ok: false, code: "verdict-not-pass", detail: `verdict is "${String(receipt.verdict ?? "<none>")}"` };
   }
+  // A pass that names no command is the false confidence this gate exists to prevent.
+  // The check is enforced here rather than left to the verifier's instructions.
+  if (list(receipt.checks).length === 0) {
+    return {
+      ok: false,
+      code: "no-checks",
+      detail: `${RECEIPT_DIR}/${RECEIPT_FILE} claims a pass without naming a check it ran`,
+    };
+  }
   // Inclusive: both stamps are wall-clock milliseconds, and the revision hash is the real
   // binding. A strict `>` false-blocks whenever the two land in the same millisecond.
   if (gate.lastVerifierAt < gate.lastMutationAt) {
@@ -185,6 +194,9 @@ export default function verdictExtension(pi: ExtensionAPI): void {
           {
             revision: computeRevision(mutations),
             changes: mutations.length,
+            // The verifier cannot inspect a change it cannot locate, and the revision hash is
+            // one-way. Without the paths it has to guess from git state.
+            paths: [...new Set(mutations.map((mutation) => mutation.path))],
             updatedAt: new Date().toISOString(),
           },
           null,

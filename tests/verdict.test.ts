@@ -169,6 +169,12 @@ describe("checkReceipt", () => {
     expect(checkReceipt({ ...good, verdict: "fail" }, gate).code).toBe("verdict-not-pass");
   });
 
+  test("rejects a pass that names no check", () => {
+    // A pass with nothing behind it is the false confidence the gate exists to prevent.
+    expect(checkReceipt({ ...good, checks: [] }, gate).code).toBe("no-checks");
+    expect(checkReceipt({ revision: "abc123", verdict: "pass" }, gate).code).toBe("no-checks");
+  });
+
   test("rejects a receipt file older than the last change", () => {
     expect(checkReceipt(good, { ...gate, receiptMtime: 500 }).code).toBe("receipt-predates-change");
   });

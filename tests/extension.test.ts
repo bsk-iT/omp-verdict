@@ -73,9 +73,13 @@ function writeReceipt(cwd: string, revision: string) {
   );
 }
 
-function currentRevision(cwd: string): string {
+function currentState(cwd: string): Record<string, unknown> {
   const raw = fs.readFileSync(path.join(cwd, ".omp", "verdict", "current.json"), "utf8");
-  return JSON.parse(raw).revision as string;
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+function currentRevision(cwd: string): string {
+  return currentState(cwd).revision as string;
 }
 
 function stopResult(value: unknown): string | undefined {
@@ -92,6 +96,19 @@ describe("verdict extension lifecycle", () => {
     await h.command("on");
     expect(fs.existsSync(path.join(cwd, ".omp", "verdict", "current.json"))).toBe(true);
     expect(h.statuses.get("verdict")).toBe("[verdict:on]");
+  });
+
+  test("publishes the changed paths for the verifier to inspect", async () => {
+    // The revision hash is one-way, so without this the verifier cannot locate the change.
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+
+    await h.command("once");
+    await h.emit("tool_call", editCall("src/a.ts"));
+    await h.emit("tool_call", editCall("src/b.ts"));
+
+    expect(currentState(cwd).paths).toEqual(["src/a.ts", "src/b.ts"]);
   });
 
   test("blocks a stop whose revision has no receipt", async () => {
