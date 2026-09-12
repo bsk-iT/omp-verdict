@@ -8,12 +8,14 @@ import {
   computeRevision,
   escapedPaths,
   extractMutationPaths,
+  isDeviceTarget,
   isReceiptPath,
   mentionsVerifier,
   modelFamilies,
   relativeTo,
   sameFamily,
   scanTree,
+  sessionDir,
   type ModelFacade,
   type Mutation,
 } from "../extensions/verdict";
@@ -67,6 +69,13 @@ describe("extractMutationPaths", () => {
   test("marks an unreadable payload instead of guessing", () => {
     expect(extractMutationPaths("write", {})).toEqual(["<unknown>"]);
   });
+
+  test("drops a device target instead of counting it as a change", () => {
+    // Regression: `write xd://retain` entered the change set, so the gate demanded verification
+    // of something no check could ever cover.
+    expect(extractMutationPaths("write", { path: "xd://retain", content: "{}" })).toEqual([]);
+    expect(extractMutationPaths("write", { path: "memory://12", content: "{}" })).toEqual([]);
+  });
 });
 
 describe("isReceiptPath", () => {
@@ -79,6 +88,31 @@ describe("isReceiptPath", () => {
   test("leaves ordinary workspace files alone", () => {
     expect(isReceiptPath("src/verdict.ts")).toBe(false);
     expect(isReceiptPath(".omp/config.yml")).toBe(false);
+  });
+});
+
+describe("isDeviceTarget", () => {
+  test("flags device schemes and one-colon device prefixes", () => {
+    expect(isDeviceTarget("xd://retain")).toBe(true);
+    expect(isDeviceTarget("memory://12")).toBe(true);
+    expect(isDeviceTarget("skill://caveman")).toBe(true);
+    expect(isDeviceTarget("xd:retain")).toBe(true);
+  });
+
+  test("keeps filesystem paths, including Windows drives", () => {
+    expect(isDeviceTarget("src/a.ts")).toBe(false);
+    expect(isDeviceTarget("C:\\repo\\a.ts")).toBe(false);
+    expect(isDeviceTarget("C:/repo/a.ts")).toBe(false);
+    expect(isDeviceTarget("/repo/a.ts")).toBe(false);
+  });
+});
+
+describe("sessionDir", () => {
+  test("is distinct per session and lives under the protected prefix", () => {
+    const first = sessionDir("/work/proj", "session-a");
+    const second = sessionDir("/work/proj", "session-b");
+    expect(first).not.toBe(second);
+    expect(first.startsWith(path.join("/work/proj", ".omp", "verdict", "sessions"))).toBe(true);
   });
 });
 

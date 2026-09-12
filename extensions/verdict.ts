@@ -5,6 +5,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 const ENTRY_TYPE = "bsk.verdict";
 const RECEIPT_DIR = path.join(".omp", "verdict");
+const SESSIONS_DIR = "sessions";
 const RECEIPT_FILE = "receipt.json";
 const STATE_FILE = "current.json";
 const VERIFIER_AGENT = "verifier";
@@ -42,6 +43,18 @@ const WALK_IGNORES: Record<string, true> = {
 type TreeScan = Map<string, number>;
 
 const RECEIPT_PREFIX = `${RECEIPT_DIR.replace(/\\/g, "/")}/`;
+
+/**
+ * The gate's state is per session, not per directory: two sessions sharing a working directory
+ * would otherwise publish to the same file and clobber each other's revision.
+ */
+export function sessionDir(cwd: string, sessionId: string): string {
+  return path.join(cwd, RECEIPT_DIR, SESSIONS_DIR, sessionId);
+}
+
+/** Forward-slash form of a session file, for prompts and block messages. */
+const sessionLabel = (sessionId: string, file: string): string =>
+  `${RECEIPT_DIR.replace(/\\/g, "/")}/${SESSIONS_DIR}/${sessionId}/${file}`;
 
 /**
  * Every file under `root` outside an ignored directory, mapped to its modification time.
@@ -109,6 +122,8 @@ export type GateContext = {
   lastVerifierAt: number;
   /** Modification time of the receipt file, or 0 when it does not exist. */
   receiptMtime: number;
+  /** Session-scoped receipt path, for messages; falls back to the unsuffixed name. */
+  receiptLabel?: string;
 };
 
 export type GateResult = { ok: boolean; code: string; detail: string };
@@ -161,6 +176,37 @@ export function computeRevision(mutations: readonly Mutation[]): string {
   return createHash("sha256").update(body).digest("hex").slice(0, 16);
 }
 
+const DEVICE_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+/** `C:\` and `C:/` are filesystem paths; every other `scheme:` is a device target. */
+const WINDOWS_DRIVE_RE = /^[a-z]:[\\/]/i;
+const DEVICE_PREFIXES = [
+  "xd:",
+  "memory:",
+  "artifact:",
+  "skill:",
+  "rule:",
+  "agent:",
+  "history:",
+  "issue:",
+  "pr:",
+  "vault:",
+  "mcp:",
+  "omp:",
+  "local:",
+];
+
+/**
+ * Device targets (`xd://retain`, `memory://…`) are not files: no check can ever cover them,
+ * so they must never enter the change set. Counting one made the gate demand verification of
+ * something that does not exist on disk.
+ */
+export function isDeviceTarget(target: string): boolean {
+  if (WINDOWS_DRIVE_RE.test(target)) return false;
+  if (DEVICE_SCHEME_RE.test(target)) return true;
+  const lower = target.toLowerCase();
+  return DEVICE_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
 export function extractMutationPaths(tool: string, input: unknown): string[] {
   if (MUTATING_TOOLS[tool] !== true) return ["<unknown>"];
   const args = record(input);
@@ -169,10 +215,13 @@ export function extractMutationPaths(tool: string, input: unknown): string[] {
 
   if (tool === "edit" || tool === "apply_patch") {
     const patch = text(args.input) ?? "";
-    const paths = [...patch.matchAll(SECTION_RE)].map((match) => match[1]);
+    const paths = [...patch.matchAll(SECTION_RE)]
+      .map((match) => match[1])
+      .filter((target) => !isDeviceTarget(target));
     if (paths.length > 0) return paths;
   }
-  return pathArg ? [pathArg] : ["<unknown>"];
+  const candidates = pathArg ? [pathArg] : ["<unknown>"];
+  return candidates.filter((target) => !isDeviceTarget(target));
 }
 
 export function isReceiptPath(target: string): boolean {
@@ -188,8 +237,9 @@ export function mentionsVerifier(input: unknown): boolean {
 }
 
 export function checkReceipt(receipt: Receipt | null, gate: GateContext): GateResult {
+  const label = gate.receiptLabel ?? `${RECEIPT_DIR}/${RECEIPT_FILE}`;
   if (!receipt) {
-    return { ok: false, code: "missing-receipt", detail: `${RECEIPT_DIR}/${RECEIPT_FILE} not found` };
+    return { ok: false, code: "missing-receipt", detail: `${label} not found` };
   }
   if (receipt.revision !== gate.revision) {
     return {
@@ -207,7 +257,7 @@ export function checkReceipt(receipt: Receipt | null, gate: GateContext): GateRe
     return {
       ok: false,
       code: "no-checks",
-      detail: `${RECEIPT_DIR}/${RECEIPT_FILE} claims a pass without naming a check it ran`,
+      detail: `${label} claims a pass without naming a check it ran`,
     };
   }
   // Inclusive: both stamps are wall-clock milliseconds, and the revision hash is the real
@@ -220,7 +270,7 @@ export function checkReceipt(receipt: Receipt | null, gate: GateContext): GateRe
     return {
       ok: false,
       code: "receipt-predates-change",
-      detail: `${RECEIPT_DIR}/${RECEIPT_FILE} was last written before the current change`,
+      detail: `${label} was last written before the current change`,
     };
   }
   return { ok: true, code: "verified", detail: gate.revision };
@@ -253,8 +303,9 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     pi.appendEntry(ENTRY_TYPE, { mode });
   };
 
-  const readReceipt = (cwd: string): { receipt: Receipt; mtime: number } | null => {
-    const target = path.join(cwd, RECEIPT_DIR, RECEIPT_FILE);
+  const readReceipt = (cwd: string, sessionId: string): { receipt: Receipt; mtime: number } | null => {
+    if (!sessionId) return null;
+    const target = path.join(sessionDir(cwd, sessionId), RECEIPT_FILE);
     try {
       const parsed = record(JSON.parse(fs.readFileSync(target, "utf8")));
       if (!parsed) return null;
@@ -266,14 +317,16 @@ export default function verdictExtension(pi: ExtensionAPI): void {
 
   // The revision the verifier must copy lives in the filesystem, never in a prompt:
   // a placeholder injected into the protocol is exactly what a model copies back verbatim.
-  const writeState = (cwd: string): void => {
+  const writeState = (cwd: string, sessionId: string): void => {
+    if (!sessionId) return;
     try {
-      const dir = path.join(cwd, RECEIPT_DIR);
+      const dir = sessionDir(cwd, sessionId);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(
         path.join(dir, STATE_FILE),
         `${JSON.stringify(
           {
+            session: sessionId,
             revision: computeRevision(mutations),
             changes: mutations.length,
             // The verifier cannot inspect a change it cannot locate, and the revision hash is
@@ -291,14 +344,15 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const evaluate = (ctx: { cwd: string; models: ModelFacade }): GateResult => {
-    const found = readReceipt(ctx.cwd);
+  const evaluate = (ctx: { cwd: string; models: ModelFacade }, sessionId: string): GateResult => {
+    const found = readReceipt(ctx.cwd, sessionId);
     return applyFamilyVeto(
       checkReceipt(found?.receipt ?? null, {
         revision: computeRevision(mutations),
         lastMutationAt,
         lastVerifierAt,
         receiptMtime: found?.mtime ?? 0,
+        receiptLabel: sessionLabel(sessionId, RECEIPT_FILE),
       }),
       modelFamilies(ctx.models),
     );
@@ -336,7 +390,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
 
         applyMode(command);
         ownerSession = ctx.sessionManager.getSessionId();
-        writeState(ctx.cwd);
+        writeState(ctx.cwd, ownerSession);
         ctx.ui.setStatus("verdict", `[verdict:${command}]`);
         ctx.ui.notify(
           `Verdict armed (${command}). Changes get a revision; the session settles as verified only when a receipt matches it.`,
@@ -356,7 +410,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         return;
       }
 
-      const gate = armed === "off" ? null : evaluate(ctx);
+      const gate = armed === "off" ? null : evaluate(ctx, ownerSession ?? "");
       ctx.ui.notify(
         [
           `Verdict: ${armed}`,
@@ -376,6 +430,8 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       // Disarmed means disarmed: no observation, no state file, no directory created in the
       // user's project. Arm resets the baseline anyway, so nothing is lost.
       if (armed === "off") return;
+
+      const sessionId = ownerSession ?? "";
 
       // The safety net for tools that write without naming the file they wrote. Taken on the
       // first call of a cycle, and `tool_call` is pre-execution, so it predates whatever this
@@ -406,7 +462,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       const at = Date.now();
       for (const target of touched) mutations.push({ seq, tool, path: target });
       lastMutationAt = at;
-      writeState(ctx.cwd);
+      writeState(ctx.cwd, sessionId);
     } catch (error) {
       pi.logger.warn("[verdict] mutation observation failed", error);
     }
@@ -415,6 +471,8 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   pi.on("session_stop", async (_event, ctx) => {
     try {
       if (armed === "off") return;
+
+      const sessionId = ownerSession ?? "";
 
       // Before the empty check: a change made through bash, eval, or lsp declares no mutation
       // at all, and an empty list is exactly what this has to catch.
@@ -431,7 +489,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
           const at = Date.now();
           for (const file of escaped) mutations.push({ seq, tool: "filesystem", path: file });
           lastMutationAt = at;
-          writeState(ctx.cwd);
+          writeState(ctx.cwd, sessionId);
         }
       }
 
@@ -444,7 +502,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       }
 
       const revision = computeRevision(mutations);
-      const gate = evaluate(ctx);
+      const gate = evaluate(ctx, sessionId);
       if (gate.ok) {
         outcome = "verified";
         // The budget belongs to one unverified revision, not to the session's lifetime.
@@ -465,7 +523,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         reason: [
           `The current revision is not verified (${gate.detail}).`,
           `Spawn the ${VERIFIER_AGENT} subagent with the goal of this change.`,
-          `It reads ${RECEIPT_DIR}/${STATE_FILE} for the revision to cite, runs the project's real checks, and writes ${RECEIPT_DIR}/${RECEIPT_FILE}.`,
+          `It reads ${sessionLabel(sessionId, STATE_FILE)} for the revision to cite, runs the project's real checks, and writes ${sessionLabel(sessionId, RECEIPT_FILE)}.`,
           `Leave that directory alone yourself, then summarize and finish the turn.`,
         ].join("\n"),
       };
@@ -492,17 +550,24 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("before_agent_start", async (event) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     if (armed === "off") return;
-    const protocol = [
-      `VERDICT GATE ACTIVE (${armed}).`,
-      `A turn that changed files may not finish until the change is independently verified:`,
-      `1. Spawn the ${VERIFIER_AGENT} subagent with the goal of the change.`,
-      `2. It reads ${RECEIPT_DIR}/${STATE_FILE} for the revision to cite, runs the project's real checks, and writes ${RECEIPT_DIR}/${RECEIPT_FILE}.`,
-      `3. Then summarize and finish.`,
-      `Never write, edit, or delete anything under ${RECEIPT_DIR}/ in this session.`,
-    ].join("\n");
-    const base = event?.systemPrompt ? `${event.systemPrompt}\n\n` : "";
-    return { systemPrompt: `${base}${protocol}` };
+    try {
+      const sessionId = ownerSession ?? ctx?.sessionManager?.getSessionId() ?? "";
+      if (!sessionId) return;
+      const protocol = [
+        `VERDICT GATE ACTIVE (${armed}).`,
+        `A turn that changed files may not finish until the change is independently verified:`,
+        `1. Spawn the ${VERIFIER_AGENT} subagent with the goal of the change.`,
+        `2. It reads ${sessionLabel(sessionId, STATE_FILE)} for the revision to cite, runs the project's real checks, and writes ${sessionLabel(sessionId, RECEIPT_FILE)}.`,
+        `3. Then summarize and finish.`,
+        `Never write, edit, or delete anything under ${RECEIPT_DIR}/ in this session.`,
+      ].join("\n");
+      const base = event?.systemPrompt ? `${event.systemPrompt}\n\n` : "";
+      return { systemPrompt: `${base}${protocol}` };
+    } catch (error) {
+      pi.logger.warn("[verdict] protocol injection failed", error);
+      return;
+    }
   });
 }

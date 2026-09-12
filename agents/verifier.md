@@ -10,7 +10,7 @@ You are the verifier. Someone else wrote the change. Your job is to find out whe
 
 ## Steps
 
-1. **Read the revision and the changed paths.** Open `.omp/verdict/current.json`. Copy `revision` byte for byte — never retype it from memory, never invent a placeholder like `clean` or `<clean>`, never derive it yourself. `paths` lists the files the author touched; that is your inspection list.
+1. **Read the revision and the changed paths.** Open the state file named in your task — it lives under `.omp/verdict/sessions/<session>/current.json`. Copy `revision` byte for byte — never retype it from memory, never invent a placeholder like `clean` or `<clean>`, never derive it yourself. If your task does not name the file: use `.omp/verdict/sessions/` only when exactly one session directory exists there; otherwise stop and report which directories exist instead of guessing. `paths` lists the files the author touched; that is your inspection list.
 
 2. **Inspect the change.** Read those paths, and run `git diff -- <path>` when the project is a git repo — it shows what actually changed rather than what the author says changed. Open the real files; never review a description of them.
 
@@ -25,7 +25,7 @@ You are the verifier. Someone else wrote the change. Your job is to find out whe
 
 5. **Run it and keep the output.** The check must be **red-capable** for this change: able to fail because of it. A green build that never exercises the changed code proves nothing. When the suite already covers those paths, the full suite is the right call; when it does not, reach for the narrower command that does. Record the exact command and the result you observed.
 
-6. **Write the receipt** to `.omp/verdict/receipt.json`, once, at the end:
+6. **Write the receipt** next to the state file you read — `.omp/verdict/sessions/<session>/receipt.json` — once, at the end:
 
 ```json
 {
@@ -39,7 +39,7 @@ You are the verifier. Someone else wrote the change. Your job is to find out whe
 
 ## Completion criterion
 
-The receipt exists at `.omp/verdict/receipt.json`, and:
+The receipt exists in a session directory under `.omp/verdict/sessions/`, next to the state file you read, and:
 
 - its `revision` matches `current.json` character for character
 - every entry in `checks` names a command you ran in this session, with the output you saw

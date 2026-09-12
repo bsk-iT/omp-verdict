@@ -13,7 +13,7 @@ Um coding agent encerra o turno dizendo "pronto". Nada no harness verifica se aq
 1. `/verdict once` arma o portão.
 2. Cada `edit`/`write` é observado pelo runtime, que calcula uma **revision** (`sha256` da lista de mudanças).
 3. Antes de encerrar, o agente precisa rodar o subagente `verifier` — outro modelo, **de família diferente**.
-4. O verificador roda os checks reais e escreve `.omp/verdict/receipt.json`.
+4. O verificador roda os checks reais e escreve o receipt da sessão (`.omp/verdict/sessions/<sessão>/receipt.json`).
 5. O runtime recalcula a revision e lê o receipt. Bateu → encerra como `verified`. Não bateu → bloqueia e diz o que falta.
 6. Dois bloqueios sem sucesso → o turno encerra marcado **`unverified`**, nunca como concluído.
 
@@ -51,7 +51,7 @@ Desligado, o custo de contexto é **zero** — nenhum protocolo é injetado.
 
 ## Receipt
 
-O runtime publica `revision` e `changes` em `.omp/verdict/current.json` a cada mudança. O verificador **lê** esse arquivo e copia o valor — nenhum dado de controle viaja por prompt.
+O runtime publica `revision` e `changes` em `.omp/verdict/sessions/<sessão>/current.json` a cada mudança. O verificador **lê** esse arquivo e copia o valor — nenhum dado de controle viaja por prompt.
 
 ```json
 {
@@ -75,6 +75,8 @@ A última é reavaliada a cada encerramento, não só ao armar: trocar de modelo
 
 A sessão dona não pode escrever, editar nem apagar nada sob `.omp/verdict/` — só o subagente verificador pode.
 
+`write` para alvos de device (`xd://`, `memory://`) não entra no conjunto de mudanças — não há arquivo para o verificador inspecionar.
+
 ## Limites conhecidos
 
 - **O receipt não é criptograficamente vinculado.** O portão garante processo, não segurança: quem quiser forjar, forja. Ele existe contra conclusão prematura, não contra adversário.
@@ -82,6 +84,8 @@ A sessão dona não pode escrever, editar nem apagar nada sob `.omp/verdict/` �
 - **Verificação fraca** — se o verificador escrever `pass` sem rodar nada, o portão passa. `checks[]` fica para auditoria humana.
 - **Família desconhecida não bloqueia.** Se o OMP não resolver a família de um dos dois lados, o veto não se aplica — os outros quatro fatos continuam valendo.
 - Sem mudança de arquivo, não há o que verificar: conversa e pesquisa encerram em silêncio.
+- **Estado por sessão.** Estado e receipt vivem em `.omp/verdict/sessions/<sessão>/` — duas sessões no mesmo diretório não se sobrescrevem. Arquivos legados na raiz de `.omp/verdict/` são ignorados; pode apagá-los.
+- **Mudança de outro processo.** A varredura que pega mudanças não declaradas continua por diretório: um arquivo alterado no mesmo diretório por outra sessão entra na revisão de quem está armado. Não há como atribuir mudanças de filesystem a um processo.
 
 ## Medição
 

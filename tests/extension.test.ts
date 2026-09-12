@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import verdictExtension from "../extensions/verdict";
+import verdictExtension, { sessionDir } from "../extensions/verdict";
 
 /**
  * Drives the extension body with a stub `pi`, because the pure-function tests cannot see the
@@ -63,8 +63,10 @@ const editCall = (file: string) => ({
 
 const verifierSpawn = { toolName: "task", input: { tasks: [{ agent: "verifier", task: "verify" }] } };
 
-function writeReceipt(cwd: string, revision: string) {
-  const dir = path.join(cwd, ".omp", "verdict");
+const SESSION = "session-a";
+
+function writeReceipt(cwd: string, revision: string, sessionId = SESSION) {
+  const dir = sessionDir(cwd, sessionId);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(
     path.join(dir, "receipt.json"),
@@ -73,13 +75,13 @@ function writeReceipt(cwd: string, revision: string) {
   );
 }
 
-function currentState(cwd: string): Record<string, unknown> {
-  const raw = fs.readFileSync(path.join(cwd, ".omp", "verdict", "current.json"), "utf8");
+function currentState(cwd: string, sessionId = SESSION): Record<string, unknown> {
+  const raw = fs.readFileSync(path.join(sessionDir(cwd, sessionId), "current.json"), "utf8");
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
-function currentRevision(cwd: string): string {
-  return currentState(cwd).revision as string;
+function currentRevision(cwd: string, sessionId = SESSION): string {
+  return currentState(cwd, sessionId).revision as string;
 }
 
 function stopResult(value: unknown): string | undefined {
@@ -94,7 +96,7 @@ describe("verdict extension lifecycle", () => {
     verdictExtension(h.pi as never);
 
     await h.command("on");
-    expect(fs.existsSync(path.join(cwd, ".omp", "verdict", "current.json"))).toBe(true);
+    expect(fs.existsSync(path.join(sessionDir(cwd, SESSION), "current.json"))).toBe(true);
     expect(h.statuses.get("verdict")).toBe("[verdict:on]");
   });
 
@@ -165,6 +167,7 @@ describe("verdict extension lifecycle", () => {
     await h.emit("tool_call", editCall("src/a.ts"));
     const reason = stopResult(await h.emit("session_stop"));
     expect(reason).toContain("not verified");
+    expect(reason).toContain("sessions/session-a/current.json");
   });
 
   test("accepts a stop once the receipt matches the revision", async () => {
@@ -279,5 +282,59 @@ describe("verdict extension lifecycle", () => {
 
     await h.emit("tool_call", editCall("src/a.ts"));
     expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+  });
+
+  test("ignores a write to a device target instead of counting it as a change", async () => {
+    // Regression: `write xd://retain` entered the change set, so the gate demanded verification
+    // of something that has no file behind it.
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+
+    await h.command("once");
+    await h.emit("tool_call", { toolName: "write", input: { path: "xd://retain", content: "{}" } });
+
+    expect(currentState(cwd).paths).toEqual([]);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+  });
+
+  test("names the session's own state file in the injected protocol", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+
+    await h.command("once");
+    const injected = (await h.emit("before_agent_start", {})) as { systemPrompt?: string };
+    expect(injected.systemPrompt).toContain(".omp/verdict/sessions/session-a/current.json");
+  });
+
+  test("two sessions in the same directory do not share state or receipts", async () => {
+    // Regression: the state file used to be keyed by working directory, so two sessions
+    // overwrote each other's revision and no receipt could ever match.
+    const cwd = makeWorkspace();
+    const a = harness(cwd, "session-a");
+    const b = harness(cwd, "session-b");
+    verdictExtension(a.pi as never);
+    verdictExtension(b.pi as never);
+
+    await a.command("once");
+    await a.emit("tool_call", editCall("src/a.ts"));
+    await b.command("once");
+    await b.emit("tool_call", editCall("src/b.ts"));
+
+    expect(currentState(cwd, "session-a").paths).toEqual(["src/a.ts"]);
+    expect(currentState(cwd, "session-b").paths).toEqual(["src/b.ts"]);
+    expect(currentRevision(cwd, "session-a")).not.toBe(currentRevision(cwd, "session-b"));
+
+    // A receipt written for B must not settle A.
+    await b.emit("tool_call", verifierSpawn);
+    writeReceipt(cwd, currentRevision(cwd, "session-b"), "session-b");
+    expect(stopResult(await a.emit("session_stop"))).toContain("not verified");
+
+    // Each side settles with its own receipt.
+    await a.emit("tool_call", verifierSpawn);
+    writeReceipt(cwd, currentRevision(cwd, "session-a"), "session-a");
+    expect(stopResult(await a.emit("session_stop"))).toBeUndefined();
+    expect(stopResult(await b.emit("session_stop"))).toBeUndefined();
   });
 });
