@@ -230,6 +230,16 @@ describe("checkReceipt", () => {
   test("rejects a receipt that omits the revision", () => {
     expect(checkReceipt({ verdict: "pass" }, gate).code).toBe("stale-receipt");
   });
+
+  test("ignores the additive audit fields", () => {
+    // C3: `verifier` and the per-check seconds are for the audit trail — the gate reads past them.
+    const audited = {
+      ...good,
+      checks: ["bun test: 57 pass (0.2s)"],
+      verifier: { model: "openai-codex/gpt-5.6-sol", effort: "xhigh" },
+    };
+    expect(checkReceipt(audited, gate)).toEqual({ ok: true, code: "verified", detail: "abc123" });
+  });
 });
 
 describe("escapedPaths", () => {

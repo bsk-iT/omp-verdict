@@ -57,9 +57,12 @@ O runtime publica `revision` e `changes` em `.omp/verdict/sessions/<sessão>/cur
 {
   "revision": "9f2c1ab4de770315",
   "verdict": "pass",
-  "checks": ["bun test: 42 pass"]
+  "checks": ["bun test: 42 pass (0.2s)"],
+  "verifier": { "model": "openai-codex/gpt-5.6-sol", "effort": "xhigh" }
 }
 ```
+
+`verifier.model`, `verifier.effort` e os segundos por check são **aditivos**: a validação lê `revision`, `verdict`, `checks` (não vazio), o spawn observado e o mtime — qualquer campo extra é ignorado. Receipt antigo, sem eles, continua válido. O verificador os tira de `modelRoles.verifier` no `config.yml` (o papel sob o qual ele roda); servem à auditoria e ao A/B de verificadores (C4).
 
 Não existe campo de timestamp. O runtime usa o **mtime do próprio arquivo**, não um valor que o modelo escreveu.
 
