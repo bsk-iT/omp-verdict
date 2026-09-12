@@ -119,6 +119,25 @@ Definições:
 - O verifier é reconhecido pelo `name` do spawn de `task` com `agent: "verifier"`; o transcript irmão com esse nome (`<sessão>/<name>.jsonl`) é o que carrega o custo dele.
 - A coluna `cost` da tabela é o total da sessão. Conferência manual: o one-liner `jq` acima soma o transcript principal; a soma dos `.jsonl` irmãos em `<sessão>/` dá o resto.
 
+### Captura
+
+Quatro contadores, todos derivados do transcript — nenhum depende de o modelo relatar bem:
+
+```
+capture (armed sessions: 2):
+  receipts that failed:      1   (blocks citing verdict "fail")
+  blocks followed by rework: 2/7   (an edit after the block, not just a fresh receipt)
+  unverified rate:           0% (0/2)
+  steps to first mutation:   p50 15 (n=2)
+```
+
+- **receipts that failed** — bloqueio cujo motivo é `verdict is "fail"`: o verificador escreveu um receipt de falha. A string vem do próprio runtime (`.omp/verdict`), não de prosa do modelo.
+- **blocks followed by rework** — bloqueio com pelo menos uma mutação **antes da próxima verificação**. Bloqueio resolvido só com um receipt novo, sem edição no meio, é burocracia — não captura.
+- **unverified rate** — fração das sessões armadas que terminaram `unverified` (bloqueadas sem nenhum verifier observado).
+- **steps to first mutation** — chamadas de ferramenta até a primeira mutação, inclusive; p50 entre as sessões armadas.
+
+Limite: um receipt `fail` que chega junto com a correção no mesmo turno não vira bloqueio e não aparece aqui — o contador vê o que o **portão recusou**, não o que o verificador reprovou em silêncio.
+
 ### Execuções reais
 
 Duas sessões armadas, um repo de teste com bug de uma linha (`gpt-5.6-luna` autor, `claude-opus-5:medium` verificador):

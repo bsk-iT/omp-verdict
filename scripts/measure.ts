@@ -27,6 +27,9 @@ type SessionReport = {
   agentCost: number;
   verifierCost: number;
   cost: number;
+  firstMutationStep: number | null;
+  failReceipts: number;
+  reworkBlocks: number;
 };
 
 type RunDuration = { agent: string; seconds: number };
@@ -131,15 +134,23 @@ function verifierTaskSpawns(entry: unknown): { spawns: number; names: string[] }
 function scanSession(file: string): SessionReport {
   const armed: string[] = [];
   const verifierNames = new Set<string>();
+  const blockPositions: number[] = [];
+  const mutationPositions: number[] = [];
+  const verifierSpawnPositions: number[] = [];
   let verifierSpawns = 0;
   let mutations = 0;
   let blocks = 0;
+  let failReceipts = 0;
   let mainCost = 0;
+  let toolCalls = 0;
+  let firstMutationStep: number | null = null;
+  let position = 0;
   let cwd = "";
 
   for (const raw of readEntries(file)) {
     const entry = record(raw);
     if (!entry) continue;
+    position += 1;
     const type = text(entry.type);
 
     const spent = spentIn(entry);
@@ -158,20 +169,33 @@ function scanSession(file: string): SessionReport {
     }
 
     if (type === "custom" && text(entry.customType) === "tool_execution_start") {
-      if (MUTATION_TOOLS.has(text(data?.toolName) ?? "")) mutations += 1;
+      toolCalls += 1;
+      if (MUTATION_TOOLS.has(text(data?.toolName) ?? "")) {
+        mutations += 1;
+        mutationPositions.push(position);
+        if (firstMutationStep === null) firstMutationStep = toolCalls;
+      }
       continue;
     }
 
     // A blocked `session_stop` lands as a core stop-continuation message. Counting the shape
     // beats matching prose: the protocol text and any note *about* the gate also contain it.
     if (type === "custom_message" && text(entry.customType) === STOP_CONTINUATION) {
-      if ((text(entry.content) ?? "").includes("verdict")) blocks += 1;
+      const reason = text(entry.content) ?? "";
+      if (reason.includes("verdict")) {
+        blocks += 1;
+        blockPositions.push(position);
+        // The gate's own reason text, not the model's prose: a `fail` receipt is the closest thing
+        // to a proven catch, and the runtime formats that reason as `verdict is "fail"`.
+        if (reason.includes('verdict is "fail"')) failReceipts += 1;
+      }
       continue;
     }
 
     const spawned = verifierTaskSpawns(raw);
     if (spawned.spawns > 0) {
       verifierSpawns += spawned.spawns;
+      verifierSpawnPositions.push(position);
       for (const name of spawned.names) verifierNames.add(name);
     }
   }
@@ -180,6 +204,12 @@ function scanSession(file: string): SessionReport {
   const outcome =
     armed.length === 0 ? "never-armed" : verifierSpawns > 0 ? "verified" : blocks > 0 ? "unverified" : "clean";
   const { agents: agentCost, verifier: verifierCost } = scanChildCosts(sessionFolder(file), verifierNames);
+  // Rework: an edit between the block and the next verification. A block answered only by a fresh
+  // receipt — no edit in between — is bureaucracy, not a catch.
+  const reworkBlocks = blockPositions.filter((block) => {
+    const nextSpawn = verifierSpawnPositions.find((spawn) => spawn > block) ?? Number.POSITIVE_INFINITY;
+    return mutationPositions.some((mutation) => mutation > block && mutation < nextSpawn);
+  }).length;
 
   return {
     session: path.basename(file, ".jsonl"),
@@ -193,6 +223,9 @@ function scanSession(file: string): SessionReport {
     agentCost,
     verifierCost,
     cost: mainCost + agentCost + verifierCost,
+    firstMutationStep,
+    failReceipts,
+    reworkBlocks,
   };
 }
 
@@ -267,6 +300,15 @@ const armedSessions = reports.filter((report) => report.armed.some((mode) => ARM
 const totalVerifierSpawns = reports.reduce((sum, report) => sum + report.verifierSpawns, 0);
 const totalBlocks = reports.reduce((sum, report) => sum + report.blocks, 0);
 
+// Capture: what the gate actually caught, as opposed to what it merely cost.
+const totalFailReceipts = reports.reduce((sum, report) => sum + report.failReceipts, 0);
+const totalReworkBlocks = reports.reduce((sum, report) => sum + report.reworkBlocks, 0);
+const unverifiedSessions = armedSessions.filter((report) => report.outcome === "unverified").length;
+const stepSamples = armedSessions
+  .map((report) => report.firstMutationStep)
+  .filter((value): value is number => value !== null)
+  .sort((a, b) => a - b);
+
 // Sessions whose transcripts carry usage. Spend is split three ways: main thread, verifier, other subagents.
 const costed = armedSessions.filter((report) => report.cost > 0);
 const sum = (values: number[]): number => values.reduce((total, value) => total + value, 0);
@@ -282,7 +324,7 @@ if (asJson) {
     JSON.stringify(
       {
         reports: armedSessions,
-        totals: { sessions: reports.length, armedSessions: armedSessions.length, totalVerifierSpawns, totalBlocks, totalCost, mainCost, agentCost, verifierCost },
+        totals: { sessions: reports.length, armedSessions: armedSessions.length, totalVerifierSpawns, totalBlocks, totalCost, mainCost, agentCost, verifierCost, totalFailReceipts, totalReworkBlocks, unverifiedSessions },
         durations: durations.runs,
         parkedRuns: durations.parked,
       },
@@ -309,6 +351,20 @@ if (asJson) {
         `${report.session.slice(0, 36).padEnd(36)} ${report.armed.join(",").padEnd(6)} ${String(report.verifierSpawns).padStart(8)} ${String(report.blocks).padStart(7)} ${String(report.mutations).padStart(6)}  ${report.outcome.padEnd(10)} ${money(report.cost).padStart(8)}`,
       );
     }
+  }
+
+  if (armedSessions.length > 0) {
+    const unverifiedRate = ((100 * unverifiedSessions) / armedSessions.length).toFixed(0);
+    console.log();
+    console.log(`capture (armed sessions: ${armedSessions.length}):`);
+    console.log(`  receipts that failed:      ${totalFailReceipts}   (blocks citing verdict "fail")`);
+    console.log(
+      `  blocks followed by rework: ${totalReworkBlocks}/${totalBlocks}   (an edit after the block, not just a fresh receipt)`,
+    );
+    console.log(`  unverified rate:           ${unverifiedRate}% (${unverifiedSessions}/${armedSessions.length})`);
+    console.log(
+      `  steps to first mutation:   ${stepSamples.length > 0 ? `p50 ${at(stepSamples, 50)}` : "n/a"} (n=${stepSamples.length})`,
+    );
   }
 
   if (costed.length === 0) {
