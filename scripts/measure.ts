@@ -23,6 +23,10 @@ type SessionReport = {
   mutations: number;
   blocks: number;
   outcome: string;
+  mainCost: number;
+  agentCost: number;
+  verifierCost: number;
+  cost: number;
 };
 
 type RunDuration = { agent: string; seconds: number };
@@ -32,6 +36,18 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 const text = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+const number = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) ? value : undefined;
+
+/** Every assistant message carries its own spend; `cost.total` is the USD figure the report adds up. */
+const spentIn = (entry: unknown): number | undefined =>
+  number(record(record(record(record(entry)?.message)?.usage)?.cost)?.total);
+
+const sessionFolder = (file: string): string => file.replace(/\.jsonl$/, "");
+
+/** Nearest-rank percentile over an ascending list; shared by durations and costs. */
+const at = (sorted: number[], percent: number): number =>
+  sorted[Math.min(Math.floor((percent / 100) * sorted.length), sorted.length - 1)];
 
 function readEntries(file: string): unknown[] {
   const raw = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
@@ -47,33 +63,87 @@ function readEntries(file: string): unknown[] {
   return out;
 }
 
+/** Only assistant messages carry `cost`; skipping every other line before `JSON.parse` keeps this cheap. */
+function sumCost(file: string): number {
+  let total = 0;
+  const raw = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.includes('"cost"')) continue;
+    try {
+      const spent = spentIn(JSON.parse(line));
+      if (spent !== undefined) total += spent;
+    } catch {
+      // A partially written tail line is expected on a live session; skip it.
+    }
+  }
+  return total;
+}
+
+/**
+ * Subagent spend lives in the session folder, one transcript per spawn. The names come from the
+ * `task` calls, so the verifier's children can be told apart from every other subagent (advisor included).
+ */
+function scanChildCosts(folder: string, verifierNames: Set<string>): { agents: number; verifier: number } {
+  let agents = 0;
+  let verifier = 0;
+  if (!fs.existsSync(folder)) return { agents, verifier };
+  for (const child of fs.readdirSync(folder, { withFileTypes: true })) {
+    if (!child.isFile() || !child.name.endsWith(".jsonl")) continue;
+    const spent = sumCost(path.join(folder, child.name));
+    if (verifierNames.has(child.name.replace(/\.jsonl$/, ""))) verifier += spent;
+    else agents += spent;
+  }
+  return { agents, verifier };
+}
+
 /** Task tool calls whose arguments name the verifier agent, flat or batched. */
-function countsVerifierSpawn(entry: unknown): boolean {
+function verifierTaskSpawns(entry: unknown): { spawns: number; names: string[] } {
+  const names: string[] = [];
+  let spawns = 0;
   const content = list(record(record(entry)?.message)?.content);
-  return content.some((block) => {
+
+  for (const block of content) {
     const call = record(block);
-    if (!call) return false;
+    if (!call) continue;
     const kind = text(call.type);
-    if (kind !== "toolCall" && kind !== "tool_use") return false;
-    if (text(call.name) !== "task") return false;
+    if (kind !== "toolCall" && kind !== "tool_use") continue;
+    if (text(call.name) !== "task") continue;
     const args = record(call.arguments);
-    if (!args) return false;
-    if (text(args.agent) === "verifier") return true;
-    return list(args.tasks).some((item) => text(record(item)?.agent) === "verifier");
-  });
+    if (!args) continue;
+
+    const count = (agent: unknown, name: unknown): void => {
+      if (text(agent) !== "verifier") return;
+      spawns += 1;
+      const spawnName = text(name);
+      if (spawnName) names.push(spawnName);
+    };
+
+    count(args.agent, args.name);
+    for (const item of list(args.tasks)) {
+      const task = record(item);
+      count(task?.agent, task?.name);
+    }
+  }
+
+  return { spawns, names };
 }
 
 function scanSession(file: string): SessionReport {
   const armed: string[] = [];
+  const verifierNames = new Set<string>();
   let verifierSpawns = 0;
   let mutations = 0;
   let blocks = 0;
+  let mainCost = 0;
   let cwd = "";
 
   for (const raw of readEntries(file)) {
     const entry = record(raw);
     if (!entry) continue;
     const type = text(entry.type);
+
+    const spent = spentIn(entry);
+    if (spent !== undefined) mainCost += spent;
 
     if (type === "session") {
       cwd = text(entry.cwd) ?? cwd;
@@ -99,14 +169,31 @@ function scanSession(file: string): SessionReport {
       continue;
     }
 
-    if (countsVerifierSpawn(raw)) verifierSpawns += 1;
+    const spawned = verifierTaskSpawns(raw);
+    if (spawned.spawns > 0) {
+      verifierSpawns += spawned.spawns;
+      for (const name of spawned.names) verifierNames.add(name);
+    }
   }
 
   const lastArmed = [...armed].reverse().find((mode) => mode !== "off") ?? "off";
   const outcome =
     armed.length === 0 ? "never-armed" : verifierSpawns > 0 ? "verified" : blocks > 0 ? "unverified" : "clean";
+  const { agents: agentCost, verifier: verifierCost } = scanChildCosts(sessionFolder(file), verifierNames);
 
-  return { session: path.basename(file, ".jsonl"), cwd, armed: [lastArmed], verifierSpawns, mutations, blocks, outcome };
+  return {
+    session: path.basename(file, ".jsonl"),
+    cwd,
+    armed: [lastArmed],
+    verifierSpawns,
+    mutations,
+    blocks,
+    outcome,
+    mainCost,
+    agentCost,
+    verifierCost,
+    cost: mainCost + agentCost + verifierCost,
+  };
 }
 
 /**
@@ -180,12 +267,22 @@ const armedSessions = reports.filter((report) => report.armed.some((mode) => ARM
 const totalVerifierSpawns = reports.reduce((sum, report) => sum + report.verifierSpawns, 0);
 const totalBlocks = reports.reduce((sum, report) => sum + report.blocks, 0);
 
+// Sessions whose transcripts carry usage. Spend is split three ways: main thread, verifier, other subagents.
+const costed = armedSessions.filter((report) => report.cost > 0);
+const sum = (values: number[]): number => values.reduce((total, value) => total + value, 0);
+const money = (value: number): string => `$${value.toFixed(2)}`;
+const sortedCosts = costed.map((report) => report.cost).sort((a, b) => a - b);
+const mainCost = sum(costed.map((report) => report.mainCost));
+const verifierCost = sum(costed.map((report) => report.verifierCost));
+const agentCost = sum(costed.map((report) => report.agentCost));
+const totalCost = mainCost + verifierCost + agentCost;
+
 if (asJson) {
   console.log(
     JSON.stringify(
       {
         reports: armedSessions,
-        totals: { sessions: reports.length, armedSessions: armedSessions.length, totalVerifierSpawns, totalBlocks },
+        totals: { sessions: reports.length, armedSessions: armedSessions.length, totalVerifierSpawns, totalBlocks, totalCost, mainCost, agentCost, verifierCost },
         durations: durations.runs,
         parkedRuns: durations.parked,
       },
@@ -206,25 +303,45 @@ if (asJson) {
   if (armedSessions.length === 0) {
     console.log("No armed session found. Arm with /verdict once, work, then re-run.");
   } else {
-    console.log("session                              mode   verifier  blocks  edits  outcome");
+    console.log("session                              mode   verifier  blocks  edits  outcome     cost");
     for (const report of armedSessions.sort((a, b) => b.verifierSpawns - a.verifierSpawns)) {
       console.log(
-        `${report.session.slice(0, 36).padEnd(36)} ${report.armed.join(",").padEnd(6)} ${String(report.verifierSpawns).padStart(8)} ${String(report.blocks).padStart(7)} ${String(report.mutations).padStart(6)}  ${report.outcome}`,
+        `${report.session.slice(0, 36).padEnd(36)} ${report.armed.join(",").padEnd(6)} ${String(report.verifierSpawns).padStart(8)} ${String(report.blocks).padStart(7)} ${String(report.mutations).padStart(6)}  ${report.outcome.padEnd(10)} ${money(report.cost).padStart(8)}`,
       );
     }
+  }
+
+  if (costed.length === 0) {
+    console.log("\nNo session with usage recorded.");
+  } else {
+    // Overhead counts the verifier only: turns spent reworking after a block cannot be attributed to the gate.
+    const verifiedGroup = costed.filter((report) => report.outcome === "verified");
+    const unverifiedGroup = costed.filter((report) => report.outcome === "unverified");
+    const meanOf = (group: SessionReport[]): string =>
+      group.length === 0 ? "n/a" : money(sum(group.map((report) => report.cost)) / group.length);
+    const overhead = totalCost > 0 ? (100 * verifierCost) / totalCost : 0;
+    console.log();
+    console.log(`cost (armed sessions with usage: ${costed.length}):`);
+    console.log(`  total ${money(totalCost)}   main ${money(mainCost)}   subagents ${money(agentCost + verifierCost)}`);
+    console.log(
+      `  per session: p50 ${money(at(sortedCosts, 50))}   p90 ${money(at(sortedCosts, 90))}   max ${money(sortedCosts[sortedCosts.length - 1])}`,
+    );
+    console.log(`  verifier ${money(verifierCost)} -> ${overhead.toFixed(1)}% of armed spend`);
+    console.log(
+      `  mean session: verified ${meanOf(verifiedGroup)} (n=${verifiedGroup.length})   unverified ${meanOf(unverifiedGroup)} (n=${unverifiedGroup.length})`,
+    );
+    console.log(`  jq cross-check: jq -s '[.[].message.usage.cost.total // empty] | add' <transcript>.jsonl`);
   }
 
   if (durations.runs.length === 0) {
     console.log("\nNo subagent runs with a usable duration were found.");
   } else {
     const seconds = durations.runs.map((run) => run.seconds).sort((a, b) => a - b);
-    const at = (percent: number): number =>
-      seconds[Math.min(Math.floor((percent / 100) * seconds.length), seconds.length - 1)];
     console.log();
     console.log(`subagent runs measured: ${seconds.length}   (parked after yield: ${durations.parked})`);
     console.log(`  durations end at the yield; the 7 min idle-TTL park tail is excluded`);
     console.log(
-      `  p50 ${(at(50) / 60).toFixed(1)} min   p90 ${(at(90) / 60).toFixed(1)} min   p95 ${(at(95) / 60).toFixed(1)} min   max ${(seconds[seconds.length - 1] / 60).toFixed(1)} min`,
+      `  p50 ${(at(seconds, 50) / 60).toFixed(1)} min   p90 ${(at(seconds, 90) / 60).toFixed(1)} min   p95 ${(at(seconds, 95) / 60).toFixed(1)} min   max ${(seconds[seconds.length - 1] / 60).toFixed(1)} min`,
     );
     console.log("  task.maxRuntimeMs cap would abort:");
     for (const cap of [10, 15, 20, 30, 45]) {

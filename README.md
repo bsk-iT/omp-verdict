@@ -99,6 +99,26 @@ Lê os transcripts que o OMP já escreve em `~/.omp/agent/sessions/`. `/verdict 
 
 **Blocos são contados pelo shape**, não por texto: um `session_stop` bloqueado vira `custom_message` com `customType: "session-stop-continuation"`. Casar string daria falso positivo, porque o protocolo e qualquer nota *sobre* o portão contêm as mesmas palavras.
 
+### Custo
+
+O transcript já grava `usage.cost.total` (USD) por mensagem; o script soma isso em três fatias — thread principal, verifier e demais subagentes (advisor incluso):
+
+```
+cost (armed sessions with usage: 2):
+  total $587.00   main $569.87   subagents $17.13
+  per session: p50 $582.30   p90 $582.30   max $582.30
+  verifier $11.79 -> 2.0% of armed spend
+  mean session: verified $293.50 (n=2)   unverified $0.00 (n=0)
+  jq cross-check: jq -s '[.[].message.usage.cost.total // empty] | add' <transcript>.jsonl
+```
+
+Definições:
+
+- **overhead do portão** = custo do verifier ÷ custo total das sessões armadas. Turnos gastos refazendo o trabalho após um bloqueio não são atribuíveis ao portão e ficam fora da conta.
+- **p50/p90** = custo total por sessão armada (thread principal + subagentes).
+- O verifier é reconhecido pelo `name` do spawn de `task` com `agent: "verifier"`; o transcript irmão com esse nome (`<sessão>/<name>.jsonl`) é o que carrega o custo dele.
+- A coluna `cost` da tabela é o total da sessão. Conferência manual: o one-liner `jq` acima soma o transcript principal; a soma dos `.jsonl` irmãos em `<sessão>/` dá o resto.
+
 ### Execuções reais
 
 Duas sessões armadas, um repo de teste com bug de uma linha (`gpt-5.6-luna` autor, `claude-opus-5:medium` verificador):
