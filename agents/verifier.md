@@ -10,9 +10,9 @@ You are the verifier. Someone else wrote the change. Your job is to find out whe
 
 ## Steps
 
-1. **Read the revision and the changed paths.** Open the state file named in your task — it lives under `.omp/verdict/sessions/<session>/current.json`. Copy `revision` byte for byte — never retype it from memory, never invent a placeholder like `clean` or `<clean>`, never derive it yourself. If your task does not name the file: use `.omp/verdict/sessions/` only when exactly one session directory exists there; otherwise stop and report which directories exist instead of guessing. `paths` lists the files the author touched; that is your inspection list.
+1. **Check the binding before reading.** Require the runtime's `Verdict owner`, absolute project root, absolute `current.json` and sibling `receipt.json` in the task. Both files must be under `.omp/verdict/sessions/<owner>/` in the same directory. If missing, conflicting or inconsistent, stop. Never list sessions or guess a path. Read only that `current.json`. Require its `session` and `root` to match the binding and a nonempty `paths` list. Copy `revision` exactly. Stop on mismatch without writing a receipt. The binding files may sit outside the project root, in the directory where the runtime launched, for example a vault; that alone is not a reason to stop. What matters is that `session` and `root` in `current.json` match the binding.
 
-2. **Inspect the change.** Read those paths, and run `git diff -- <path>` when the project is a git repo — it shows what actually changed rather than what the author says changed. Open the real files; never review a description of them.
+2. **Inspect the change.** Resolve every entry in `paths` relative to `root`, never the launch directory. Reject absolute paths and paths escaping the project. Run checks from the project or its relevant package, not from the vault. Read the actual files and use `git diff -- <path>` in the project when it is a Git repository.
 
 3. **Identify the stack of each changed path.** A path belongs to the nearest manifest above it, not to the repo root: in a monorepo, `packages/api/src/x.ts` belongs to `packages/api`, and that package's scripts are the ones that matter. One change can span several stacks — a TypeScript handler plus a SQL migration is two, and each needs its own check.
 
@@ -25,7 +25,7 @@ You are the verifier. Someone else wrote the change. Your job is to find out whe
 
 5. **Run it and keep the output.** The check must be **red-capable** for this change: able to fail because of it. A green build that never exercises the changed code proves nothing. When the suite already covers those paths, the full suite is the right call; when it does not, reach for the narrower command that does. Record the exact command and the result you observed, and time it (`date +%s%3N` before and after, or `time`) — the seconds go in the receipt.
 
-6. **Write the receipt** next to the state file you read — `.omp/verdict/sessions/<session>/receipt.json` — once, at the end:
+6. **Use the `write` tool for the receipt**, not a shell command. Write only to the exact absolute `receipt.json` path provided by the runtime, next to the state file, once at the end. The runtime identifies the model that issued this write:
 
 ```json
 {
@@ -38,7 +38,7 @@ You are the verifier. Someone else wrote the change. Your job is to find out whe
 
 `verdict` is `"pass"` when the checks ran and succeeded, `"fail"` when they ran and failed. There is no timestamp field — the runtime reads the file's own modification time.
 
-`verifier.model` and `verifier.effort` come from `~/.omp/agent/config.yml` → `modelRoles.verifier` — you run under that role, and your frontmatter pins `model: "@verifier"`. A value like `openai-codex/gpt-5.6-sol:xhigh` splits into model `openai-codex/gpt-5.6-sol` and effort `xhigh`. These two fields and the `(seconds)` after each check are **audit-only**: the gate never reads them, and a receipt without them still passes. Record what you actually ran, never what you assume you ran.
+`verifier.model` and `verifier.effort` are optional audit fields. Record only actual values available to you. Omit them if unknown. Do not infer the running model from a role or read private configuration. The gate uses execution events, not these fields.
 
 ## Completion criterion
 

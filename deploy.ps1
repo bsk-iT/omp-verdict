@@ -14,10 +14,21 @@ $agentDir = Join-Path $dst 'agents'
 
 if ($DryRun) {
     Write-Host '[dry-run] copiaria: extensions\verdict.ts -> extensions\'
+    Write-Host '[dry-run] copiaria: extensions\lib\project.ts -> extensions\lib\'
+    Write-Host '[dry-run] copiaria: extensions\lib\authorship.ts -> extensions\lib\'
     Write-Host '[dry-run] copiaria: agents\verifier.md -> agents\'
 } else {
     New-Item -ItemType Directory -Force -Path $extDir | Out-Null
     New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
+
+    $libDir = Join-Path $extDir 'lib'
+    New-Item -ItemType Directory -Force -Path $libDir | Out-Null
+    foreach ($module in @('project.ts', 'authorship.ts')) {
+        $target = Join-Path $libDir $module
+        if (Test-Path $target) { Copy-Item $target "$target.bak-$stamp" }
+        Copy-Item (Join-Path $src "extensions\lib\$module") $target -Force
+        Write-Host "ok: extensions\lib\$module"
+    }
 
     $extTarget = Join-Path $extDir 'verdict.ts'
     if (Test-Path $extTarget) { Copy-Item $extTarget "$extTarget.bak-$stamp" }
