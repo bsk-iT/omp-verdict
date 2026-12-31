@@ -32,11 +32,11 @@ Um agente de código encerra o turno dizendo "pronto", e nada confere se é verd
 | Parte | Conteúdo |
 |---|---|
 | Portão | bloqueia o encerramento sem comprovante válido; depois de dois bloqueios na mesma revisão, encerra como `unverified`, nunca como concluído |
-| Autoria | identifica o modelo que fez cada escrita observada, inclusive em subagentes; mudança encontrada no disco sem autor abre uma pergunta: fui eu, foi um agente desta sessão (quando há candidato) ou não sei |
+| Autoria | identifica o modelo de cada escrita observada (inclusive subagentes); mudança sem autor é revisada e encerra `unverified` |
 | Revisor reserva | se o `verifier` cair por limite de uso ou falha do provedor, o modelo principal pode revisar; se a revisão não for independente, só vale com o seu aceite |
 | Várias abas | cada sessão tem o próprio estado e o próprio projeto, mesmo com todas abertas na mesma pasta |
 | Consulta | outras extensões perguntam pelo evento `verdict:query` se o trabalho está aprovado e quais arquivos a aprovação cobre |
-| Medição | `scripts/measure.ts` lê o histórico do OMP e mostra custo, bloqueios e retrabalho |
+| Medição | `scripts/measure.ts` lê o histórico do OMP: custo, bloqueios, retrabalho e delegações por rota, papel e modelo |
 
 ## Como funciona
 
@@ -74,21 +74,37 @@ Reinicie o OMP para carregar a extensão.
 | `/verdict off` | Desliga |
 | `/verdict reset` | Recomeça a contagem de mudanças |
 | `/verdict status` | Mostra modo, projeto, revisão, autores e resultado |
+| `/verdict doctor` | Diagnóstico somente leitura (funciona desligado): modo, raiz, modelos, conflito de família e prontidão |
 
-Se o OMP abre em um vault do Obsidian e o projeto fica em outra pasta, informe o caminho absoluto na mensagem ou fixe-o no comando:
+Se o OMP abre num vault do Obsidian e o projeto fica em outra pasta, **ninguém precisa dizer a pasta ao Verdict**. A raiz se fixa sozinha — linha `Project root:` como primeira linha do `task`, primeiro destino absoluto dentro do projeto, raiz restaurada ou comando:
 
 ```text
 /verdict on "E:\Projetos\Meu Projeto"
 ```
+
+Caminhos soltos em pedidos e tarefas nunca fixam raiz. Leitura e notas no vault funcionam sem raiz; chamada mista é recusada só naquela chamada.
+
+**Vários projetos numa sessão:** delegar ou escrever noutro projeto guarda o estado do atual e ativa o outro, sem misturar pendências nem aprovações. Projeto guardado com pendência segura o `verified` do conjunto até voltar a ele.
 
 ## Limites
 
 - **Não é sandbox nem assinatura criptográfica.** O portão evita conclusão prematura, não um adversário com acesso à máquina.
 - **A qualidade depende do verificador.** Um `pass` dado sem rodar nada ainda passa; as checagens ficam registradas para você auditar.
 - **Pastas geradas ficam fora da varredura.** Mudança feita só por shell em `dist`, `build` ou `node_modules` não é detectada.
+- **Artefatos transitórios ficam fora da varredura** (`logs/`, `test-results/`, `playwright-report/`, logs rotacionados). Fonte, fixtures e arquivo rastreado pelo Git nunca são ignorados.
+- **Mudança sem autor nunca aprova:** uma revisão normal é pedida uma vez e o turno encerra `unverified`, sem insistir. **Não autoriza publicar.**
 - **Retomar a sessão recomeça a base.** Termine a verificação na mesma sessão.
 
 A [referência técnica](docs/REFERENCIA.md) traz o formato do comprovante, a consulta entre extensões, as regras de autoria, a lista completa de limites e as medições.
+
+## Medição
+
+```sh
+bun scripts/measure.ts             # relatório legível
+bun scripts/measure.ts --json      # dados brutos (aditivo: chave `delegations`)
+```
+
+Além do portão, o script compara delegações pelo cabeçalho do `task`, separando rota **pedida** de **efetiva**. Custo e tokens vêm por papel e modelo; o que não foi gravado fica `n/a`/`null`. Detalhes na [referência técnica](docs/REFERENCIA.md#medição).
 
 ## Testes
 

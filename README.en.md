@@ -34,11 +34,11 @@ The extension's questions to the user are in Portuguese.
 | Part | Contents |
 |---|---|
 | Gate | blocks the turn from settling without a valid receipt; after two blocks on the same revision it settles as `unverified`, never as done |
-| Authorship | identifies the model behind each observed write, subagents included; a change found on disk with no known author prompts a question: it was me, it was an agent in this session (when there is a candidate), or I don't know |
+| Authorship | identifies the model behind each observed write (subagents included); a change with no observed author is reviewed and settles as `unverified` |
 | Fallback reviewer | if the `verifier` fails because of a usage limit or a provider error, the main model may review; if that review is not independent, it only counts with your consent |
 | Multiple tabs | each session has its own state and its own project, even when they all start in the same folder |
 | Query | other extensions ask through the `verdict:query` event whether the work is approved and which files the approval covers |
-| Measurement | `scripts/measure.ts` reads the OMP history and reports cost, blocks and rework |
+| Measurement | `scripts/measure.ts` reads the OMP history: cost, blocks, rework and delegations by route, role and model |
 
 ## How it works
 
@@ -76,21 +76,37 @@ Restart OMP to load the extension.
 | `/verdict off` | Turns it off |
 | `/verdict reset` | Restarts change tracking |
 | `/verdict status` | Shows mode, project, revision, authors and result |
+| `/verdict doctor` | Read-only diagnosis (works while off): mode, root, models, family conflict and readiness |
 
-If OMP starts in an Obsidian vault and the project lives elsewhere, give the absolute path in your message or pin it in the command:
+If OMP starts in an Obsidian vault and the project lives elsewhere, **nobody has to tell Verdict the folder**. The root fixes itself — a `Project root:` first line in each `task`, the first absolute destination inside the project, the restored root, or the command:
 
 ```text
 /verdict on "E:\Projects\My Project"
 ```
+
+Loose paths in prompt or task text never fix a root. Reading and vault notes work with no root; a mixed call is refused only for that call.
+
+**Several projects in one session:** delegating or writing in another project parks the current project's state and activates the other, without mixing pending work or approvals. A parked project with pending work holds back the combined `verified` until it is settled.
 
 ## Limits
 
 - **Not a sandbox or a cryptographic signature.** The gate prevents premature completion, not an adversary with access to the machine.
 - **Quality depends on the verifier.** A `pass` given without running anything still passes; the checks are recorded for you to audit.
 - **Generated folders are not scanned.** A shell-only change in `dist`, `build` or `node_modules` goes undetected.
+- **Transient artifacts are not scanned** (`logs/`, `test-results/`, `playwright-report/`, rotated logs). Source files, fixtures and git-tracked files are never ignored.
+- **An unattributed change never approves:** one normal review is asked once and the turn settles as `unverified`, without insisting. **It does not authorize publishing.**
 - **Resuming a session restarts the baseline.** Finish the verification in the same session.
 
 The [technical reference](docs/REFERENCIA.md), in Portuguese, covers the receipt format, the query between extensions, the authorship rules, the full list of limits and the measurements.
+
+## Measurement
+
+```sh
+bun scripts/measure.ts             # readable report
+bun scripts/measure.ts --json      # raw data (additive: `delegations` key)
+```
+
+Besides the gate, the script compares delegations by the `task` header, separating **requested** from **effective** route. Cost and tokens come per role and model; anything not recorded stays `n/a`/`null`. Details in the [technical reference](docs/REFERENCIA.md#medição).
 
 ## Tests
 
