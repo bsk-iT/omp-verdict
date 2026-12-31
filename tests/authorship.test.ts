@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import verdictExtension, { UNKNOWN_AUTHOR_LABELS } from "../extensions/verdict";
+import verdictExtension from "../extensions/verdict";
 
 /**
  * End-to-end authorship contract, driven through the extension surface only: parent
@@ -18,7 +18,7 @@ type Handler = (event: unknown, ctx: unknown) => unknown;
 type BusListener = (data: unknown) => void;
 type ModelSpec = { provider: string; id: string };
 type Author = { path: string; model: string | null };
-type State = { revision: string; paths: string[]; authors: Author[] };
+type State = { revision: string; paths: string[]; authors: Author[]; candidates: string[]; candidateUnknown: boolean };
 
 type HarnessState = {
   currentModel: ModelSpec;
@@ -158,9 +158,7 @@ function harness(
         state.onSelect?.();
         state.onConfirm?.();
         if (state.selectAnswers.length) return state.selectAnswers.shift();
-        return state.confirmAnswers.shift()
-          ? UNKNOWN_AUTHOR_LABELS.human
-          : UNKNOWN_AUTHOR_LABELS.cancel;
+        return undefined;
       },
     },
     sessionManager: { getSessionId: () => SESSION, getBranch: () => [] },
@@ -202,7 +200,13 @@ const receiptPath = (cwd: string): string => path.join(stateDir(cwd), "receipt.j
 
 function readState(cwd: string): State {
   const raw = JSON.parse(fs.readFileSync(statePath(cwd), "utf8")) as Partial<State>;
-  return { revision: raw.revision ?? "", paths: raw.paths ?? [], authors: raw.authors ?? [] };
+  return {
+    revision: raw.revision ?? "",
+    paths: raw.paths ?? [],
+    authors: raw.authors ?? [],
+    candidates: raw.candidates ?? [],
+    candidateUnknown: raw.candidateUnknown ?? false,
+  };
 }
 
 const authorOf = (cwd: string, file: string): string | null | undefined =>
@@ -307,10 +311,11 @@ async function subagentCall(
 async function subagentWrite(
   h: Harness,
   cwd: string,
-  opts: { provider: string; model: string; rel: string; content?: string; edit?: boolean; isError?: boolean },
+  opts: { provider: string; model: string; rel: string; content?: string; edit?: boolean; isError?: boolean; agent?: string },
 ): Promise<void> {
   const content = opts.content ?? "changed\n";
   await subagentCall(h, {
+    agent: opts.agent,
     provider: opts.provider,
     model: opts.model,
     tool: opts.edit ? "edit" : "write",
@@ -386,6 +391,62 @@ describe("authorship gate", () => {
     expect(authorOf(cwd, "src/a.ts")).toBe("openai/gpt-worker");
   });
 
+  test("sonic generation delegate is recorded with its effective model and passes against another family", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd, {
+      coordinator: { provider: "openai", id: "gpt-coord" },
+      verifierRole: { provider: "anthropic", id: "claude-role" },
+    });
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    await subagentWrite(h, cwd, { agent: "sonic", provider: "openai", model: "sonic-gen", rel: "src/gen.ts" });
+    await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
+
+    expect(await stopBlocked(h)).toBe(false);
+    expect(readState(cwd).authors).toEqual([{ path: "src/gen.ts", model: "openai/sonic-gen" }]);
+  });
+
+  test("sonic generation delegate sharing the effective verifier family is vetoed", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd, {
+      coordinator: { provider: "openai", id: "gpt-coord" },
+      verifierRole: { provider: "openai", id: "gpt-role" },
+    });
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    await subagentWrite(h, cwd, { agent: "sonic", provider: "anthropic", model: "claude-sonic-gen", rel: "src/gen.ts" });
+    // The role points at openai, but this verifier actually ran on an anthropic model.
+    await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier-effective" });
+
+    expect(await stopBlocked(h)).toBe(true);
+    expect(authorOf(cwd, "src/gen.ts")).toBe("anthropic/claude-sonic-gen");
+  });
+
+  test("scout bulk-read delegate that only reads is never an author", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd, {
+      coordinator: { provider: "openai", id: "gpt-coord" },
+      verifierRole: { provider: "anthropic", id: "claude-role" },
+    });
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    await parentWrite(h, cwd, "src/real.ts", "real\n");
+    await subagentCall(h, {
+      agent: "scout",
+      provider: "openai",
+      model: "scout-model",
+      tool: "read",
+      input: { path: "src/real.ts" },
+    });
+    await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
+
+    expect(await stopBlocked(h)).toBe(false);
+    expect(readState(cwd).authors).toEqual([{ path: "src/real.ts", model: "openai/gpt-coord" }]);
+  });
+
   test("mixed authors survive a coordinator model switch, each with its effective model", async () => {
     const cwd = makeWorkspace();
     const h = harness(cwd, {
@@ -451,63 +512,41 @@ describe("authorship gate", () => {
     expect(readState(cwd).paths).toEqual(["src/real.ts"]);
   });
 
-  test("human confirms an unknown-author change: passes and the author reads human", async () => {
-    const cwd = makeWorkspace();
-    const h = harness(cwd, { hasUI: true, confirmAnswers: [true] });
-    verdictExtension(h.pi as never);
-    await armWithSnapshot(h);
+  test("an unknown-author change is reviewed without any question and settles unverified", async () => {
+    for (const hasUI of [true, false]) {
+      const cwd = makeWorkspace();
+      const h = harness(cwd, { hasUI });
+      verdictExtension(h.pi as never);
+      await armWithSnapshot(h);
 
-    writeDisk(cwd, "src/unknown.ts");
-    await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
+      writeDisk(cwd, "src/unknown.ts");
+      await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
 
-    expect(h.state.selectCalls).toBe(1);
-    expect(await stopBlocked(h)).toBe(false);
-    expect(authorOf(cwd, "src/unknown.ts")).toBe("human");
+      expect(h.state.selectCalls).toBe(0);
+      // Unverified settles without blocking the turn again over missing authorship.
+      expect(await stopBlocked(h)).toBe(false);
+      expect(authorOf(cwd, "src/unknown.ts")).toBeNull();
+      expect(readState(cwd).candidates).toEqual([]);
+    }
   });
 
-  test("human refuses an unknown-author change: blocks on the first stop", async () => {
+  test("a second unknown change is also reviewed and stays unverified, never asked", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { hasUI: true, confirmAnswers: [false] });
-    verdictExtension(h.pi as never);
-    await armWithSnapshot(h);
-
-    writeDisk(cwd, "src/unknown.ts");
-    await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
-
-    expect(h.state.selectCalls).toBeGreaterThanOrEqual(1);
-    expect(await stopBlocked(h)).toBe(true);
-    expect(authorOf(cwd, "src/unknown.ts")).toBeNull();
-  });
-
-  test("without UI the human is never asked and the unknown change blocks", async () => {
-    const cwd = makeWorkspace();
-    const h = harness(cwd, { hasUI: false, confirmAnswers: [true] });
-    verdictExtension(h.pi as never);
-    await armWithSnapshot(h);
-
-    writeDisk(cwd, "src/unknown.ts");
-    await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
-
-    expect(h.state.selectCalls).toBe(0);
-    expect(await stopBlocked(h)).toBe(true);
-    expect(authorOf(cwd, "src/unknown.ts")).toBeNull();
-  });
-
-  test("a new unknown change after confirmation is not covered by the earlier yes", async () => {
-    const cwd = makeWorkspace();
-    const h = harness(cwd, { hasUI: true, confirmAnswers: [true, false] });
+    const h = harness(cwd, { hasUI: true });
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
     writeDisk(cwd, "src/first.ts");
     await spawn(h, "verifier");
-    expect(h.state.selectCalls).toBe(1);
+    expect(h.state.selectCalls).toBe(0);
 
     writeDisk(cwd, "src/second.ts");
     await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
 
-    expect(await stopBlocked(h)).toBe(true);
+    expect(await stopBlocked(h)).toBe(false);
+    expect(authorOf(cwd, "src/first.ts")).toBeNull();
     expect(authorOf(cwd, "src/second.ts")).toBeNull();
+    expect(h.state.selectCalls).toBe(0);
   });
 
   test("a receipt on disk with no observed verifier writer model never passes", async () => {
@@ -564,7 +603,7 @@ describe("authorship gate", () => {
 
   test("a scan record is replaced when the attributed event lands after the scan", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { hasUI: true, confirmAnswers: [false] });
+    const h = harness(cwd, { hasUI: true });
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
@@ -588,7 +627,7 @@ describe("authorship gate", () => {
     });
     writeDisk(cwd, "src/race.ts");
     await spawn(h, "verifier");
-    expect(h.state.selectCalls).toBe(1);
+    expect(h.state.selectCalls).toBe(0);
 
     h.emitBus("task:subagent:event", {
       id: subId,
@@ -598,36 +637,46 @@ describe("authorship gate", () => {
 
     expect(await stopBlocked(h)).toBe(false);
     expect(readState(cwd).authors).toEqual([{ path: "src/race.ts", model: "openai/gpt-worker" }]);
-    expect(h.state.selectCalls).toBe(1);
+    expect(h.state.selectCalls).toBe(0);
   });
 
-  test("an attributed event after human confirmation still faces the family veto", async () => {
+  test("an attributed event landing after the scan still faces the family veto", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { hasUI: true, confirmAnswers: [true] });
+    const h = harness(cwd, { hasUI: true });
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
+    // The worker call starts and its write lands before the scan records it; the
+    // execution-end event arriving after the scan replaces the provisional record,
+    // and the replaced author is then vetoed like any attributed author.
+    const workerTask = await spawn(h, "worker");
+    const subId = nextId("sub");
+    const callId = nextId("tc");
+    h.emitBus("task:subagent:lifecycle", { id: subId, agent: "worker", status: "started", parentToolCallId: workerTask });
+    h.emitBus("task:subagent:event", {
+      id: subId,
+      event: {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "openai",
+          model: "gpt-worker",
+          content: [{ type: "toolCall", id: callId, name: "write", arguments: { path: "src/race.ts", content: "changed\n" } }],
+        },
+      },
+    });
     writeDisk(cwd, "src/race.ts");
-    const taskCallId = await spawn(h, "verifier");
-    expect(h.state.selectCalls).toBe(1);
-    expect(authorOf(cwd, "src/race.ts")).toBe("human");
+    await spawn(h, "verifier");
+    expect(h.state.selectCalls).toBe(0);
 
-    busCall(h, {
-      agent: "worker",
-      taskCallId,
-      provider: "openai",
-      model: "gpt-worker",
-      tool: "write",
-      input: { path: "src/race.ts", content: "changed\n" },
+    h.emitBus("task:subagent:event", {
+      id: subId,
+      event: { type: "tool_execution_end", toolName: "write", toolCallId: callId, isError: false },
     });
     await runVerifier(h, cwd, { provider: "openai", id: "gpt-verifier" });
 
     expect(await stopBlocked(h)).toBe(true);
-    // The external change predates the worker call, so both records stay: human + worker.
-    expect(readState(cwd).authors).toEqual([
-      { path: "src/race.ts", model: "human" },
-      { path: "src/race.ts", model: "openai/gpt-worker" },
-    ]);
+    expect(readState(cwd).authors).toEqual([{ path: "src/race.ts", model: "openai/gpt-worker" }]);
   });
 
   test("a write landing after a scan is not duplicated by the next scan", async () => {
@@ -647,52 +696,20 @@ describe("authorship gate", () => {
     expect(readState(cwd).authors).toEqual([{ path: "src/late.ts", model: "openai/gpt-worker" }]);
   });
 
-  test("declining confirmation still allows asking about new unknown files", async () => {
+  test("repeated verifier spawns never prompt about unattributed changes", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { hasUI: true, confirmAnswers: [false, false] });
+    const h = harness(cwd, { hasUI: true });
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
     writeDisk(cwd, "src/first.ts");
     await spawn(h, "verifier");
-    expect(h.state.selectCalls).toBe(1);
-
     writeDisk(cwd, "src/second.ts");
     await spawn(h, "verifier");
-    expect(h.state.selectCalls).toBe(2);
-
     await spawn(h, "verifier");
-    expect(h.state.selectCalls).toBe(2);
-  });
 
-  test("a worker event landing during the confirmation dialog keeps its authorship and veto", async () => {
-    const cwd = makeWorkspace();
-    const h = harness(cwd, { hasUI: true, confirmAnswers: [true] });
-    verdictExtension(h.pi as never);
-    await armWithSnapshot(h);
-
-    writeDisk(cwd, "src/race.ts");
-    const workerTask = await spawn(h, "worker");
-    h.state.onConfirm = () => {
-      busCall(h, {
-        agent: "worker",
-        taskCallId: workerTask,
-        provider: "openai",
-        model: "gpt-worker",
-        tool: "write",
-        input: { path: "src/race.ts", content: "changed\n" },
-      });
-    };
-    await spawn(h, "verifier");
-    expect(h.state.selectCalls).toBe(1);
-
-    await runVerifier(h, cwd, { provider: "openai", id: "gpt-verifier" });
-
-    expect(await stopBlocked(h)).toBe(true);
-    expect(readState(cwd).authors).toEqual([
-      { path: "src/race.ts", model: "human" },
-      { path: "src/race.ts", model: "openai/gpt-worker" },
-    ]);
+    expect(h.state.selectCalls).toBe(0);
+    expect(readState(cwd).paths).toEqual(expect.arrayContaining(["src/first.ts", "src/second.ts"]));
   });
 
   test("a verifier write without declared content never approves, even with a valid receipt on disk", async () => {
@@ -742,11 +759,10 @@ describe("authorship gate", () => {
     expect(authorOf(cwd, "src/a.ts")).toBe("openai/gpt-coord");
   });
 
-  test("agent answer: a subagent shell formatter approves under a different-family verifier, coordinator excluded", async () => {
+  test("candidates: a subagent shell formatter is recorded as a lead, never as author", async () => {
     const cwd = makeWorkspace();
     const h = harness(cwd, {
       coordinator: { provider: "anthropic", id: "claude-coord" },
-      selectAnswers: [UNKNOWN_AUTHOR_LABELS.agent],
     });
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
@@ -763,14 +779,17 @@ describe("authorship gate", () => {
     });
     await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
 
-    expect(h.state.selectOptions[0]).toContain(UNKNOWN_AUTHOR_LABELS.agent);
+    expect(h.state.selectCalls).toBe(0);
+    // Reviewed by the different-family verifier, but authorship stays unconfirmed:
+    // the turn settles unverified instead of blocking or approving.
     expect(await stopBlocked(h)).toBe(false);
-    expect(readState(cwd).authors).toEqual([{ path: "src/fmt.ts", model: "openai/gpt-worker" }]);
+    expect(readState(cwd).authors).toEqual([{ path: "src/fmt.ts", model: null }]);
+    expect(readState(cwd).candidates).toEqual(["openai/gpt-worker"]);
   });
 
-  test("agent answer: a candidate sharing the verifier family blocks", async () => {
+  test("candidates: a candidate sharing the verifier family still settles unverified", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.agent] });
+    const h = harness(cwd, {});
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
@@ -783,13 +802,14 @@ describe("authorship gate", () => {
     });
     await runVerifier(h, cwd, { provider: "openai", id: "gpt-verifier" });
 
-    expect(await stopBlocked(h)).toBe(true);
-    expect(authorOf(cwd, "src/fmt.ts")).toBe("openai/gpt-worker");
+    expect(await stopBlocked(h)).toBe(false);
+    expect(authorOf(cwd, "src/fmt.ts")).toBeNull();
+    expect(readState(cwd).candidates).toEqual(["openai/gpt-worker"]);
   });
 
-  test("agent answer: two candidates are recorded for every unattributed path", async () => {
+  test("candidates: every capable emitter of the cycle is recorded as a lead", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.agent] });
+    const h = harness(cwd, {});
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
@@ -810,20 +830,17 @@ describe("authorship gate", () => {
     await runVerifier(h, cwd, { provider: "xai", id: "grok-verifier" });
 
     expect(await stopBlocked(h)).toBe(false);
-    const authors = readState(cwd).authors;
-    expect(authors.filter((a) => a.path === "src/a.ts").map((a) => a.model).sort()).toEqual([
-      "anthropic/claude-b",
-      "openai/gpt-a",
+    const state = readState(cwd);
+    expect(state.authors).toEqual([
+      { path: "src/a.ts", model: null },
+      { path: "src/b.ts", model: null },
     ]);
-    expect(authors.filter((a) => a.path === "src/b.ts").map((a) => a.model).sort()).toEqual([
-      "anthropic/claude-b",
-      "openai/gpt-a",
-    ]);
+    expect([...state.candidates].sort()).toEqual(["anthropic/claude-b", "openai/gpt-a"]);
   });
 
-  test("agent answer: a principal that ran bash is a candidate", async () => {
+  test("candidates: a principal that ran bash is recorded as a lead", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.agent] });
+    const h = harness(cwd, {});
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
@@ -831,48 +848,30 @@ describe("authorship gate", () => {
     await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
 
     expect(await stopBlocked(h)).toBe(false);
-    expect(readState(cwd).authors).toEqual([{ path: "src/fmt.ts", model: "openai/gpt-coord" }]);
+    expect(readState(cwd).authors).toEqual([{ path: "src/fmt.ts", model: null }]);
+    expect(readState(cwd).candidates).toEqual(["openai/gpt-coord"]);
+    expect(h.state.selectCalls).toBe(0);
   });
 
-  test("cancel label and dismissed select both block like a refusal", async () => {
-    for (const answer of [UNKNOWN_AUTHOR_LABELS.cancel, undefined] as const) {
-      const cwd = makeWorkspace();
-      const h = harness(cwd, { selectAnswers: [answer] });
-      verdictExtension(h.pi as never);
-      await armWithSnapshot(h);
-
-      await subagentCall(h, {
-        provider: "openai",
-        model: "gpt-worker",
-        tool: "bash",
-        input: { command: "formatter" },
-        apply: () => writeDisk(cwd, "src/fmt.ts"),
-      });
-      await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
-
-      expect(h.state.selectOptions[0]).toContain(UNKNOWN_AUTHOR_LABELS.agent);
-      expect(await stopBlocked(h)).toBe(true);
-      expect(authorOf(cwd, "src/fmt.ts")).toBeNull();
-    }
-  });
-
-  test("without a candidate the agent answer is not offered; the human answer still works", async () => {
+  test("without any capable emitter the change has no candidates and stays unattributed", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.human] });
+    const h = harness(cwd, {});
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
     writeDisk(cwd, "src/manual.ts");
     await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
 
-    expect(h.state.selectOptions[0]).toEqual([UNKNOWN_AUTHOR_LABELS.human, UNKNOWN_AUTHOR_LABELS.cancel]);
+    expect(h.state.selectCalls).toBe(0);
     expect(await stopBlocked(h)).toBe(false);
-    expect(authorOf(cwd, "src/manual.ts")).toBe("human");
+    expect(authorOf(cwd, "src/manual.ts")).toBeNull();
+    expect(readState(cwd).candidates).toEqual([]);
+    expect(readState(cwd).candidateUnknown).toBe(false);
   });
 
-  test("an unidentified capable emitter removes the agent answer", async () => {
+  test("an unidentified capable emitter is recorded as unknown, not as a candidate", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.agent] });
+    const h = harness(cwd, {});
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
@@ -885,14 +884,16 @@ describe("authorship gate", () => {
     });
     await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
 
-    expect(h.state.selectOptions[0]).not.toContain(UNKNOWN_AUTHOR_LABELS.agent);
-    expect(await stopBlocked(h)).toBe(true);
+    expect(h.state.selectCalls).toBe(0);
+    expect(await stopBlocked(h)).toBe(false);
     expect(authorOf(cwd, "src/fmt.ts")).toBeNull();
+    expect(readState(cwd).candidates).toEqual([]);
+    expect(readState(cwd).candidateUnknown).toBe(true);
   });
 
-  test("a late attributed event after the agent answer replaces every candidate copy", async () => {
+  test("a late attributed event replaces only its own provisional record", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.agent] });
+    const h = harness(cwd, {});
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
@@ -922,8 +923,10 @@ describe("authorship gate", () => {
     });
 
     await spawn(h, "verifier");
-    expect(h.state.selectCalls).toBe(1);
-    expect(readState(cwd).authors.filter((a) => a.path === "src/race.ts")).toHaveLength(2);
+    expect(h.state.selectCalls).toBe(0);
+    expect(readState(cwd).authors.filter((a) => a.path === "src/race.ts")).toEqual([
+      { path: "src/race.ts", model: null },
+    ]);
 
     h.emitBus("task:subagent:event", {
       id: subId,
@@ -932,18 +935,17 @@ describe("authorship gate", () => {
     await runVerifier(h, cwd, { provider: "xai", id: "grok-verifier" });
 
     expect(await stopBlocked(h)).toBe(false);
-    expect(readState(cwd).authors.filter((a) => a.path === "src/race.ts")).toEqual([
+    const state = readState(cwd);
+    expect(state.authors.filter((a) => a.path === "src/race.ts")).toEqual([
       { path: "src/race.ts", model: "openai/gpt-worker" },
     ]);
-    expect(readState(cwd).authors.filter((a) => a.path === "src/other.ts").map((a) => a.model).sort()).toEqual([
-      "anthropic/claude-b",
-      "openai/gpt-worker",
-    ]);
+    expect(state.authors.filter((a) => a.path === "src/other.ts")).toEqual([{ path: "src/other.ts", model: null }]);
+    expect([...state.candidates].sort()).toEqual(["anthropic/claude-b", "openai/gpt-worker"]);
   });
 
   test("candidates are cleared on a new base", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.agent] });
+    const h = harness(cwd, {});
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
@@ -956,33 +958,35 @@ describe("authorship gate", () => {
     });
     await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
     expect(await stopBlocked(h)).toBe(false);
+    expect(readState(cwd).candidates).toEqual(["openai/gpt-worker"]);
 
     await h.command("once");
     writeDisk(cwd, "src/manual.ts");
-    h.state.selectAnswers.push(UNKNOWN_AUTHOR_LABELS.human);
     await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
 
-    expect(h.state.selectOptions.at(-1)).toEqual([UNKNOWN_AUTHOR_LABELS.human, UNKNOWN_AUTHOR_LABELS.cancel]);
+    expect(h.state.selectCalls).toBe(0);
     expect(await stopBlocked(h)).toBe(false);
-    expect(authorOf(cwd, "src/manual.ts")).toBe("human");
+    expect(authorOf(cwd, "src/manual.ts")).toBeNull();
+    expect(readState(cwd).candidates).toEqual([]);
   });
 
   test("device-only and receipt-only mutating calls do not make their issuer a candidate", async () => {
     {
       const cwd = makeWorkspace();
-      const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.human] });
+      const h = harness(cwd, {});
       verdictExtension(h.pi as never);
       await armWithSnapshot(h);
       await parentCall(h, cwd, "write", { path: "agent://peer-msg", content: "hi" });
       writeDisk(cwd, "src/manual.ts");
       await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
-      expect(h.state.selectOptions[0]).toEqual([UNKNOWN_AUTHOR_LABELS.human, UNKNOWN_AUTHOR_LABELS.cancel]);
+      expect(h.state.selectCalls).toBe(0);
       expect(await stopBlocked(h)).toBe(false);
-      expect(authorOf(cwd, "src/manual.ts")).toBe("human");
+      expect(authorOf(cwd, "src/manual.ts")).toBeNull();
+      expect(readState(cwd).candidates).toEqual([]);
     }
     for (const scenario of ["device", "receipt"] as const) {
       const cwd = makeWorkspace();
-      const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.human] });
+      const h = harness(cwd, {});
       verdictExtension(h.pi as never);
       await armWithSnapshot(h);
       await subagentCall(h, {
@@ -999,15 +1003,16 @@ describe("authorship gate", () => {
       });
       writeDisk(cwd, "src/manual.ts");
       await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
-      expect(h.state.selectOptions[0]).toEqual([UNKNOWN_AUTHOR_LABELS.human, UNKNOWN_AUTHOR_LABELS.cancel]);
+      expect(h.state.selectCalls).toBe(0);
       expect(await stopBlocked(h)).toBe(false);
-      expect(authorOf(cwd, "src/manual.ts")).toBe("human");
+      expect(authorOf(cwd, "src/manual.ts")).toBeNull();
+      expect(readState(cwd).candidates).toEqual([]);
     }
   });
 
-  test("a mutating call with unknown target still counts as a candidate", async () => {
+  test("a mutating call with unknown target still counts as a candidate lead", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.agent] });
+    const h = harness(cwd, {});
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
 
@@ -1015,14 +1020,15 @@ describe("authorship gate", () => {
     writeDisk(cwd, "src/fmt.ts");
     await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
 
-    expect(h.state.selectOptions[0]).toContain(UNKNOWN_AUTHOR_LABELS.agent);
+    expect(h.state.selectCalls).toBe(0);
     expect(await stopBlocked(h)).toBe(false);
-    expect(authorOf(cwd, "src/fmt.ts")).toBe("openai/gpt-coord");
+    expect(authorOf(cwd, "src/fmt.ts")).toBeNull();
+    expect(readState(cwd).candidates).toEqual(["openai/gpt-coord"]);
   });
 
-  test("verifier window closes when it ends: later shell changes regain the agent answer", async () => {
+  test("verifier window closes when it ends: later shell changes are still collected as unattributed", async () => {
     const cwd = makeWorkspace();
-    const h = harness(cwd, { selectAnswers: [UNKNOWN_AUTHOR_LABELS.agent] });
+    const h = harness(cwd, {});
     verdictExtension(h.pi as never);
     await armWithSnapshot(h);
     await parentWrite(h, cwd, "src/a.ts");
@@ -1053,12 +1059,12 @@ describe("authorship gate", () => {
     });
     await runVerifier(h, cwd, { provider: "anthropic", id: "claude-verifier" });
 
-    expect(h.state.selectOptions[0]).toContain(UNKNOWN_AUTHOR_LABELS.agent);
+    expect(h.state.selectCalls).toBe(0);
     expect(await stopBlocked(h)).toBe(false);
-    expect(readState(cwd).authors.filter((a) => a.path === "src/fmt.ts").map((a) => a.model).sort()).toEqual([
-      "openai/gpt-coord",
-      "openai/gpt-worker",
+    expect(readState(cwd).authors.filter((a) => a.path === "src/fmt.ts")).toEqual([
+      { path: "src/fmt.ts", model: null },
     ]);
+    expect([...readState(cwd).candidates].sort()).toEqual(["openai/gpt-coord", "openai/gpt-worker"]);
   });
 
   test("closing the verifier window does not invalidate a valid receipt when nothing changed", async () => {

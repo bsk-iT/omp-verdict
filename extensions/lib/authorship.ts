@@ -14,6 +14,8 @@ export const READONLY_TOOLS: Record<string, true> = {
   ask: true,
   wait: true,
   task: true,
+  // Coordinator discovery by exact project name: locates directories, reads no code.
+  maestro_locate_project: true,
 };
 type PendingCall = { tool: string; input: unknown; model: string | null };
 type Actor = { agent: string; parent: string | null; calls: Map<string, PendingCall>; providerError: string | null };

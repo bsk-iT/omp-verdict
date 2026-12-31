@@ -2,11 +2,14 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { spawnSync } from "node:child_process";
 import { projectRoots } from "./lib/project";
 import { READONLY_TOOLS, observeSubagents } from "./lib/authorship";
 
 const ENTRY_TYPE = "bsk.verdict";
 const QUERY_CHANNEL = "verdict:query";
+const HEALTH_CHANNEL = "verdict:health";
+const MAESTRO_HEALTH_CHANNEL = "maestro:health";
 const RECEIPT_DIR = path.join(".omp", "verdict");
 const SESSIONS_DIR = "sessions";
 const RECEIPT_FILE = "receipt.json";
@@ -15,12 +18,6 @@ const VERIFIER_AGENT = "verifier";
 const VERIFIER_ROLE = "@verifier";
 const MAX_BLOCKS = 2;
 const MUTATING_TOOLS: Record<string, true> = { edit: true, write: true, apply_patch: true };
-/** Labels of the unattributed-authorship dialog; `select` resolves to the chosen label or `undefined` on cancel. */
-export const UNKNOWN_AUTHOR_LABELS = {
-  human: "Fui eu",
-  agent: "Foi um agente desta sessão",
-  cancel: "Não sei / cancelar",
-} as const;
 /** Provider-side failures that keep work moving via a main-session review. */
 const PROVIDER_FAILURE_RE =
   /usage[ _-]?limit|quota|rate[ _-]?limit|too many requests|\b429\b|unauthori[sz]ed|authentication|invalid api key|\b401\b|\b403\b|service unavailable|overloaded|\b50[23]\b|provider unavailable/i;
@@ -95,7 +92,8 @@ const defaultRoot = (cwd: string): string | null =>
  * derives from. A directory is entered only when the dirent itself reports one, so a
  * symlink cycle cannot hang the walk.
  */
-export function scanTree(root: string): StampScan {
+export function scanTree(root: string, ignoreRoots?: readonly string[]): StampScan {
+  const ignored = new Set((ignoreRoots ?? []).map((entry) => pathKey(path.resolve(entry))));
   const files: StampScan = new Map();
   const walk = (dir: string, prefix: string): void => {
     let entries: fs.Dirent[];
@@ -108,7 +106,8 @@ export function scanTree(root: string): StampScan {
       const name = String(entry.name);
       const relative = prefix ? `${prefix}/${name}` : name;
       if (entry.isDirectory()) {
-        if (!isWalkIgnored(name)) walk(path.join(dir, name), relative);
+        // A nested tracked root owns its subtree: the enclosing scan never enters it.
+        if (!isWalkIgnored(name) && !ignored.has(pathKey(path.join(dir, name)))) walk(path.join(dir, name), relative);
         continue;
       }
       if (!entry.isFile()) continue;
@@ -145,15 +144,55 @@ const samePath = (left: string, right: string): boolean => {
 const sameStamp = (left: FileStamp, right: FileStamp): boolean =>
   left.mtime === right.mtime && left.size === right.size && left.ctime === right.ctime;
 
+const TRANSIENT_DIRS: Record<string, true> = { "playwright-report": true };
+/** Segments that mark generated output: churn only under one of these, never by extension alone. */
+const ARTIFACT_DIRS: Record<string, true> = { logs: true, log: true, "test-results": true };
+/** Source/config extensions: a file like this is project content wherever it lives. */
+const SOURCE_LIKE_RE =
+  /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|ya?ml|toml|py|rb|go|rs|java|kt|kts|cs|fs|php|sh|ps1|bash|zsh|css|scss|less|vue|svelte|sql)$/i;
+/** Segments whose files are deliberate test inputs or expectations, never churn. */
+const PRESERVED_DIRS: Record<string, true> = {
+  fixtures: true,
+  fixture: true,
+  "__fixtures__": true,
+  snapshots: true,
+  "__snapshots__": true,
+  testdata: true,
+  "test-data": true,
+};
+
+/**
+ * Transient test/log output the scan must not chase. Applied only to scan-discovered
+ * diffs: an explicit tool write to the same path still enters the revision, and
+ * fixture/snapshot segments are always preserved. No per-file git probing.
+ */
+export function isTransientArtifact(file: string): boolean {
+  const parts = file.split(/[\\/]/).map((part) => pathKey(part));
+  if (parts.some((part) => PRESERVED_DIRS[part] === true)) return false;
+  if (parts.some((part) => TRANSIENT_DIRS[part] === true)) return true;
+  const base = parts[parts.length - 1] ?? "";
+  // Source/config code is project content wherever it lives (e.g. test-results/config.ts).
+  if (SOURCE_LIKE_RE.test(base)) return false;
+  if (/\.log\.\d+$/.test(base)) return true;
+  // A bare `.log` name is not an artifact signal: only output directories mark churn,
+  // so a pre-existing untracked log at the root is treated like any other file.
+  return parts.some((part) => ARTIFACT_DIRS[part] === true);
+}
+
 /** Whether any live file's full stamp differs; the gate's own artifacts never count. */
-export function stampChanged(before: StampScan, after: StampScan): boolean {
+export function stampChanged(before: StampScan, after: StampScan, keepPaths?: ReadonlySet<string>): boolean {
+  // A path the cycle explicitly wrote or approved is never transient-filtered, even
+  // when its name looks like churn (an explicit `.log` write counts, so its later
+  // drift must drop the approval too).
+  const ignored = (name: string): boolean =>
+    pathKey(name).startsWith(RECEIPT_PREFIX) || (isTransientArtifact(name) && keepPaths?.has(pathKey(name)) !== true);
   for (const [key, stamp] of after) {
-    if (pathKey(stamp.name).startsWith(RECEIPT_PREFIX)) continue;
+    if (ignored(stamp.name)) continue;
     const previous = before.get(key);
     if (!previous || !sameStamp(previous, stamp)) return true;
   }
   for (const [key, stamp] of before) {
-    if (!after.has(key) && !pathKey(stamp.name).startsWith(RECEIPT_PREFIX)) return true;
+    if (!after.has(key) && !ignored(stamp.name)) return true;
   }
   return false;
 }
@@ -171,6 +210,8 @@ export function escapedPaths(before: StampScan, after: StampScan): string[] {
   for (const [key, stamp] of before) {
     if (!after.has(key)) changed.add(stamp.name);
   }
+  // Raw diff: transient filtering belongs to the scan call site, which knows which
+  // paths this cycle explicitly wrote (those are never filtered).
   return [...changed].filter((file) => !pathKey(file).startsWith(RECEIPT_PREFIX)).sort();
 }
 
@@ -190,6 +231,9 @@ export type VerdictQueryResult =
   | "unverified"
   | "error";
 
+/** Who fixed the root: the operator's arm folder, or a delegation/destination; absent in old payloads = "operator". */
+export type PinnedBy = "operator" | "delegation" | null;
+
 export type VerdictQueryResponse = {
   version: 1;
   sessionId: string;
@@ -206,16 +250,39 @@ export type VerdictQueryResponse = {
   mainReview: boolean;
   /** Approved files for `root`, relative with `/`, deduplicated, deleted included; empty unless `verified`. */
   paths: string[];
+  /** Whether the root was pinned (arm folder, `Project root:` line, destination, or restored pin); additive in version 1. */
+  pinned: boolean;
+  /** "operator" for `/verdict on|once <folder>`, "delegation" for a `Project root:` line or destination, else null. */
+  pinnedBy: PinnedBy;
 };
 
 export type VerdictQueryPayload = {
   version: 1;
   sessionId: string;
+  /** Absolute root to answer for (active or parked); omitted = the active root, as before. */
+  root?: string;
   respond: (status: VerdictQueryResponse) => void;
 };
 
+export type VerdictHealthResponse = {
+  version: 1;
+  sessionId: string;
+  mode: Armed;
+  root: string | null;
+  pinned: boolean;
+  pinnedBy: PinnedBy;
+  /** Active root first, then parked roots; in-memory only, never a disk scan. */
+  roots: { root: string; state: "active" | "parked" }[];
+};
+
+export type VerdictHealthPayload = {
+  version: 1;
+  sessionId: string;
+  respond: (health: VerdictHealthResponse) => void;
+};
+
 export type Mutation = { seq: number; tool: string; path: string };
-type Contribution = Mutation & { model: string | null; fromScan?: boolean; agentAssigned?: boolean };
+type Contribution = Mutation & { model: string | null; fromScan?: boolean };
 
 export type Receipt = {
   revision?: unknown;
@@ -248,6 +315,13 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 const text = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+
+/** Display label for a resolved model: the id string itself, or an `id`/`name`/`model` field. */
+const modelLabelOf = (model: unknown): string | null => {
+  if (typeof model === "string" && model) return model;
+  const found = record(model);
+  return text(found?.id) ?? text(found?.name) ?? text(found?.model) ?? null;
+};
 
 /** Resolve both lineages; the model may change mid-session, so this is read at every gate evaluation. */
 export function modelFamilies(models: ModelFacade): ModelFamilies {
@@ -490,7 +564,6 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   let verifierModel: string | null = null;
   let observedReceipt: { raw: string; model: string | null; at: number } | null = null;
   let launchDir = "";
-  const declinedKeys = new Set<string>();
   const mainCalls = new Map<string, string | null>();
   /** Effective models that emitted a disk-capable tool call this cycle (verifier excluded). */
   const candidateModels = new Set<string>();
@@ -514,12 +587,27 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   let receiptReviewer: "verifier" | "main" | null = null;
   let fallbackIndependent = false;
   let acceptedFallbackRevision: string | null = null;
+  /** Revision that already received its one normal review attempt (verifier spawn). */
+  let reviewAttemptedRevision: string | null = null;
+  /** Revision whose one review was already requested at turn end (same-revision re-ask guard). */
+  let reviewRequestedRevision: string | null = null;
+
+  /** Whether the single normal review was already attempted or requested for the current revision. */
+  const reviewAttempted = (): boolean =>
+    observedReceipt !== null ||
+    reviewAttemptedRevision !== null ||
+    acceptedFallbackRevision !== null ||
+    (ownerSession !== null && reviewRequestedRevision !== null && reviewRequestedRevision === revisionFor(ownerSession));
   /** Call-start sequence per pending mutating call, for provisional replacement rules. */
   const onsetByCall = new Map<string, number>();
   let root: string | null = null;
-  let suggested: string[] = [];
   let pinned = false;
-  let ambiguous = false;
+  let pinnedBy: PinnedBy = null;
+  /** Complete cycles of roots set aside by a switch, keyed by `pathKey(root)`; only `root` is live. */
+  const parkedRoots = new Map<string, RootCycle>();
+  /** Parent `task` calls tracked for subagent observation; a switch is refused while any is running. */
+  const trackedTaskParents = new Set<string>();
+  const runningSubagents = new Set<string>();
   let rememberedApproval: RememberedApproval | null = null;
   let accumulatedApproval: AccumulatedApproval | null = null;
   let subInstance = false;
@@ -583,27 +671,6 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     return targets.length > 0 && !targets.every(isReceiptPath);
   };
 
-  /**
-   * Candidate authors for the agent answer, or null when it must not be offered: no
-   * candidate, an unidentified capable emitter, or an unknown recorded inside the
-   * verifier's capable window — that change may be the verifier's own shell work.
-   * Unknowns recorded after the window closed (verifier terminated, scan done) are
-   * other agents' work again and keep the agent answer.
-   */
-  const agentCandidates = (unknown: readonly Contribution[]): string[] | null => {
-    if (candidateUnknown) return null;
-    if (
-      verifierWindow &&
-      unknown.some(
-        (item) =>
-          item.seq > verifierWindow.start && (verifierWindow.end === null || item.seq <= verifierWindow.end),
-      )
-    ) {
-      return null;
-    }
-    return candidateModels.size ? [...candidateModels] : null;
-  };
-
   // The bus handler receives no ctx, so the last handler ctx is kept for models and job snapshot.
   // Only the owning session's ctx may replace it: a foreign ctx with an empty snapshot would
   // mask this session's running work and seed state it does not own.
@@ -619,24 +686,180 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     liveRunningJobs = () => ((ctx.getAsyncJobSnapshot?.()?.running ?? []) as unknown[]);
   };
 
-  /** Whether a write landed inside the approved root, ignoring the gate's own artifacts. */
+  /**
+   * Void the remembered approval of every target's owner root (active or parked),
+   * so a disarmed write the scan may never see (e.g. under `dist`) still drops the
+   * approval of the root that owns the file. Returns whether any approval fell.
+   */
   const dropsRemembered = (tool: string, input: unknown): boolean => {
-    if (!rememberedApproval) return false;
-    const approved = rememberedApproval;
-    return extractMutationPaths(tool, input).some((target) => {
-      if (target === "<unknown>" || isReceiptPath(target)) return false;
-      const relative = relativeTo(approved.root, path.resolve(launchDir, target));
+    let dropped = false;
+    for (const target of extractMutationPaths(tool, input)) {
+      if (target === "<unknown>" || isReceiptPath(target)) continue;
+      const abs = path.resolve(launchDir, target);
+      const owner = ownerRootFor(abs);
+      if (!owner) continue;
       // `.git` is ignored by the scan, so a tool write there must not count either.
-      const key = pathKey(relative);
-      return (
-        relative !== ".." &&
-        !relative.startsWith("../") &&
-        !path.isAbsolute(relative) &&
-        key !== ".git" &&
-        !key.startsWith(".git/")
-      );
-    });
+      const key = pathKey(relativeTo(owner, abs));
+      if (key === ".git" || key.startsWith(".git/")) continue;
+      if (rememberedApproval && samePath(rememberedApproval.root, owner)) {
+        rememberedApproval = null;
+        dropped = true;
+        continue;
+      }
+      for (const parked of parkedRoots.values()) {
+        if (parked.root && samePath(parked.root, owner) && parked.rememberedApproval) {
+          parked.rememberedApproval = null;
+          dropped = true;
+        }
+      }
+    }
+    return dropped;
   };
+
+  /** Approved path keys for `forRoot`, so explicitly approved files are never transient-filtered. */
+  const approvedKeepPaths = (forRoot: string): ReadonlySet<string> | undefined =>
+    accumulatedApproval && samePath(accumulatedApproval.root, forRoot)
+      ? new Set(accumulatedApproval.entries.keys())
+      : undefined;
+
+  /**
+   * One batched index lookup: which transient-looking candidates does git track?
+   * A tracked log is project content, never churn. Fixed arguments, no shell, and
+   * only called when candidates exist; any failure returns null and callers treat
+   * every candidate as tracked (conservative: never filter on doubt).
+   */
+  const trackedBatch = (rootDir: string, candidates: string[]): Set<string> | null => {
+    // No enclosing repository: nothing is tracked, so churn filtering applies as-is.
+    if (!climbProjectRoot(rootDir)) return new Set();
+    try {
+      const specs = candidates.map((candidate) => `:(literal)${candidate}`);
+      const run = spawnSync("git", ["-C", rootDir, "ls-files", "-z", "--", ...specs], {
+        encoding: "utf8",
+        shell: false,
+        timeout: 10_000,
+      });
+      if (run.error || run.status !== 0) return null;
+      return new Set(run.stdout.split("\0").filter(Boolean).map((p) => pathKey(p.replace(/\\/g, "/"))));
+    } catch {
+      return null;
+    }
+  };
+
+  /** Keep-set for stamp comparisons: approved paths plus tracked transient drift. */
+  const rememberedKeep = (rootDir: string, before: StampScan, after: StampScan): ReadonlySet<string> => {
+    const keep = new Set(approvedKeepPaths(rootDir) ?? []);
+    const candidates: string[] = [];
+    for (const [key, stamp] of after) {
+      const prev = before.get(key);
+      if ((!prev || !sameStamp(prev, stamp)) && isTransientArtifact(stamp.name) && !keep.has(key)) candidates.push(stamp.name);
+    }
+    for (const [key, stamp] of before) {
+      if (!after.has(key) && isTransientArtifact(stamp.name) && !keep.has(key)) candidates.push(stamp.name);
+    }
+    if (candidates.length) {
+      const tracked = trackedBatch(rootDir, candidates);
+      for (const candidate of candidates) if (tracked === null || tracked.has(pathKey(candidate))) keep.add(pathKey(candidate));
+    }
+    return keep;
+  };
+
+  /** Every tracked root spelling (active first as stored, then parked), resolved once per call. */
+  const trackedRootList = (): string[] => {
+    const roots = new Set<string>();
+    if (root) roots.add(path.resolve(root));
+    for (const parked of parkedRoots.values()) if (parked.root) roots.add(path.resolve(parked.root));
+    return [...roots];
+  };
+
+  /** The innermost tracked root containing `abs` — the unique owner of that file — or null. */
+  const ownerRootFor = (abs: string, roots: readonly string[] = trackedRootList()): string | null => {
+    let owner: string | null = null;
+    for (const candidate of roots) {
+      if (insideDir(candidate, abs) && (!owner || candidate.length > owner.length)) owner = candidate;
+    }
+    return owner;
+  };
+
+  /**
+   * Scan of one tracked root with every existing tracked descendant subtree excluded.
+   * A descendant whose folder is gone is not excluded: its deletions belong to the
+   * enclosing scan again, and its own cycle reports missing (see parkedPendingRoots).
+   */
+  /**
+   * The enclosing tracked root a declaration/destination resolves to, or null when
+   * the folder stands alone. A clean default root (never declared, nothing recorded)
+   * is abandonable: an inner declaration/destination narrows past it instead of
+   * resolving to it, and the switch discards it rather than parking it.
+   */
+  /**
+   * Park the active capture in the map for a swap sweep and return the restore:
+   * an entry that already existed (e.g. just parked by `fixRoot`) is put back,
+   * only an entry this sweep added is removed — never another cycle's pendency.
+   */
+  const parkActiveForSwap = (active: RootCycle): (() => void) => {
+    const key = active.root ? pathKey(active.root) : null;
+    const previous = key ? parkedRoots.get(key) : undefined;
+    if (key) parkedRoots.set(key, active);
+    return () => {
+      if (!key) return;
+      if (previous) parkedRoots.set(key, previous);
+      else parkedRoots.delete(key);
+    };
+  };
+
+  /** Swap a parked cycle in, collect its disk, store it back, and restore the active cycle. */
+  const collectParkedCycle = (key: string, cwd: string, sessionId: string): RootCycle | undefined => {
+    const parked = parkedRoots.get(key);
+    if (!parked) return undefined;
+    const active = captureCycle();
+    const restoreActive = parkActiveForSwap(active);
+    try {
+      applyCycle(parked);
+      collect(cwd, sessionId);
+      const updated = captureCycle();
+      parkedRoots.set(key, updated);
+      return updated;
+    } finally {
+      restoreActive();
+      applyCycle(active);
+      writeState(cwd, sessionId);
+    }
+  };
+
+  const enclosingForResolution = (dir: string, cwd: string, sessionId: string): string | null => {
+    const owner = ownerRootFor(dir);
+    if (!owner || samePath(owner, dir)) return owner;
+    if (root && samePath(owner, root)) {
+      // "Clean" is a disk question, not a memory one: sweep the active default
+      // root first so a shell change since the base counts as recorded alteration.
+      if (pinnedBy === null) collect(cwd, sessionId);
+      return pinnedBy === null && mutations.length === 0 && !rememberedApproval && !accumulatedApproval ? null : owner;
+    }
+    for (const [key, cycle] of parkedRoots.entries()) {
+      if (cycle.root && samePath(cycle.root, owner)) {
+        if (cycle.pinnedBy !== null) return owner;
+        const updated = collectParkedCycle(key, cwd, sessionId);
+        return updated &&
+          updated.mutations.length === 0 &&
+          !updated.rememberedApproval &&
+          !updated.accumulatedApproval
+          ? null
+          : owner;
+      }
+    }
+    return owner;
+  };
+
+  const scanOwned = (forRoot: string): StampScan =>
+    scanTree(
+      forRoot,
+      trackedRootList().filter(
+        (candidate) =>
+          !samePath(candidate, forRoot) &&
+          insideDir(forRoot, candidate) &&
+          fs.statSync(candidate, { throwIfNoEntry: false })?.isDirectory() === true,
+      ),
+    );
 
   /** The remembered approval, dropped as soon as any project file differs from its scan. */
   const rememberedIfValid = (): RememberedApproval | null => {
@@ -646,7 +869,8 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       accumulatedApproval = null;
       return null;
     }
-    if (stampChanged(rememberedApproval.scan, scanTree(rememberedApproval.root))) {
+    const live = scanOwned(rememberedApproval.root);
+    if (stampChanged(rememberedApproval.scan, live, rememberedKeep(rememberedApproval.root, rememberedApproval.scan, live))) {
       rememberedApproval = null;
       return null;
     }
@@ -679,19 +903,36 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   /** Every new base with a known root and active mode is born from a scan, never null. */
   const primeBase = (): void => {
     treeSnapshot =
-      armed !== "off" && root && fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() ? scanTree(root) : null;
+      armed !== "off" && root && fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() ? scanOwned(root) : null;
   };
 
-  const baseline = (): void => {
+  const baseline = (opts?: { keepObservers?: boolean; keepInFlight?: boolean }): void => {
     mutations = [];
     verifierModel = null;
     observedReceipt = null;
-    declinedKeys.clear();
-    mainCalls.clear();
-    candidateModels.clear();
-    candidateUnknown = false;
+    // The call that fixes a fresh root already registered its author/candidacy at
+    // message_end; clearing them here would orphan that first mutation.
+    if (!opts?.keepInFlight) {
+      mainCalls.clear();
+      candidateModels.clear();
+      candidateUnknown = false;
+    } else {
+      // Fresh cycle, but the fixing call is already in flight: its model stays a
+      // candidate lead, while the parked cycle's candidates do not leak across roots.
+      candidateModels.clear();
+      candidateUnknown = false;
+      for (const model of mainCalls.values()) {
+        if (model) candidateModels.add(model);
+        else candidateUnknown = true;
+      }
+    }
     verifierWindow = null;
-    observers.clear();
+    // A root switch keeps observers: a late subagent event must still land in its parked root.
+    if (!opts?.keepObservers) {
+      observers.clear();
+      trackedTaskParents.clear();
+      runningSubagents.clear();
+    }
     seq = 0;
     lastMutationAt = 0;
     lastVerifierAt = 0;
@@ -705,15 +946,125 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     fallbackReview = null;
     fallbackIndependent = false;
     acceptedFallbackRevision = null;
+    reviewAttemptedRevision = null;
+    reviewRequestedRevision = null;
     rememberedApproval = null;
     accumulatedApproval = null;
   };
 
-  const applyMode = (mode: Armed): void => {
+  const applyMode = (mode: Armed, clearParked = true): void => {
     armed = mode;
     baseline();
+    // Operator off/rearm forgets parked roots; the internal once-disarm after a verified
+    // stop keeps them so per-root queries keep answering (see the verified-stop path).
+    if (clearParked) parkedRoots.clear();
     outcome = mode === "off" ? "none" : "armed";
-    pi.appendEntry(ENTRY_TYPE, { mode, root, pinned });
+    pi.appendEntry(ENTRY_TYPE, { mode, root, pinned, pinnedBy });
+  };
+
+  /** One root's complete live cycle, parked/restored whole by a switch; never mixed across roots. */
+  type RootCycle = {
+    root: string | null;
+    pinned: boolean;
+    pinnedBy: PinnedBy;
+    mutations: Contribution[];
+    verifierModel: string | null;
+    observedReceipt: { raw: string; model: string | null; at: number } | null;
+    mainCalls: Map<string, string | null>;
+    candidateModels: string[];
+    candidateUnknown: boolean;
+    verifierWindow: { start: number; end: number | null } | null;
+    seq: number;
+    lastMutationAt: number;
+    lastVerifierAt: number;
+    blocks: number;
+    blocksRevision: string;
+    outcome: string;
+    treeSnapshot: StampScan | null;
+    reviewedStamps: StampScan | null;
+    latestVerifierParent: string | null;
+    fallbackReview: { parent: string; revision: string } | null;
+    receiptReviewer: "verifier" | "main" | null;
+    fallbackIndependent: boolean;
+    acceptedFallbackRevision: string | null;
+    reviewAttemptedRevision: string | null;
+    reviewRequestedRevision: string | null;
+    onsetByCall: Map<string, number>;
+    rememberedApproval: RememberedApproval | null;
+    accumulatedApproval: AccumulatedApproval | null;
+  };
+
+  /** Snapshot the live cycle (sets/maps baseline would clear are copied, others shallow-copied). */
+  const captureCycle = (): RootCycle => ({
+    root,
+    pinned,
+    pinnedBy,
+    mutations: mutations.map((mutation) => ({ ...mutation })),
+    verifierModel,
+    observedReceipt: observedReceipt ? { ...observedReceipt } : null,
+    mainCalls: new Map(mainCalls),
+    candidateModels: [...candidateModels],
+    candidateUnknown,
+    verifierWindow: verifierWindow ? { ...verifierWindow } : null,
+    seq,
+    lastMutationAt,
+    lastVerifierAt,
+    blocks,
+    blocksRevision,
+    outcome,
+    treeSnapshot: treeSnapshot ? new Map(treeSnapshot) : null,
+    reviewedStamps: reviewedStamps ? new Map(reviewedStamps) : null,
+    latestVerifierParent,
+    fallbackReview: fallbackReview ? { ...fallbackReview } : null,
+    receiptReviewer,
+    fallbackIndependent,
+    acceptedFallbackRevision,
+    reviewAttemptedRevision,
+    reviewRequestedRevision,
+    onsetByCall: new Map(onsetByCall),
+    rememberedApproval: rememberedApproval
+      ? { ...rememberedApproval, authors: [...rememberedApproval.authors], scan: new Map(rememberedApproval.scan) }
+      : null,
+    accumulatedApproval: accumulatedApproval
+      ? {
+          root: accumulatedApproval.root,
+          entries: new Map([...accumulatedApproval.entries].map(([key, entry]) => [key, { ...entry }])),
+        }
+      : null,
+  });
+
+  const applyCycle = (cycle: RootCycle): void => {
+    root = cycle.root;
+    pinned = cycle.pinned;
+    pinnedBy = cycle.pinnedBy;
+    mutations = cycle.mutations;
+    verifierModel = cycle.verifierModel;
+    observedReceipt = cycle.observedReceipt;
+    mainCalls.clear();
+    for (const [key, value] of cycle.mainCalls) mainCalls.set(key, value);
+    candidateModels.clear();
+    for (const model of cycle.candidateModels) candidateModels.add(model);
+    candidateUnknown = cycle.candidateUnknown;
+    verifierWindow = cycle.verifierWindow;
+    seq = cycle.seq;
+    lastMutationAt = cycle.lastMutationAt;
+    lastVerifierAt = cycle.lastVerifierAt;
+    blocks = cycle.blocks;
+    blocksRevision = cycle.blocksRevision;
+    outcome = cycle.outcome;
+    treeSnapshot = cycle.treeSnapshot;
+    reviewedStamps = cycle.reviewedStamps;
+    latestVerifierParent = cycle.latestVerifierParent;
+    fallbackReview = cycle.fallbackReview;
+    receiptReviewer = cycle.receiptReviewer;
+    fallbackIndependent = cycle.fallbackIndependent;
+    acceptedFallbackRevision = cycle.acceptedFallbackRevision;
+    reviewAttemptedRevision = cycle.reviewAttemptedRevision;
+    reviewRequestedRevision = cycle.reviewRequestedRevision;
+    onsetByCall.clear();
+    for (const [key, value] of cycle.onsetByCall) onsetByCall.set(key, value);
+    rememberedApproval = cycle.rememberedApproval;
+    accumulatedApproval = cycle.accumulatedApproval;
   };
 
   // The revision the verifier must copy lives in the filesystem, never in a prompt:
@@ -735,6 +1086,10 @@ export default function verdictExtension(pi: ExtensionAPI): void {
             // The verifier cannot inspect a change it cannot locate, and the revision hash is
             // one-way. Without the paths it has to guess from git state.
             paths: [...new Set(mutations.map((mutation) => mutation.path))],
+            // Leads only, never authors: models that emitted a disk-capable call this cycle.
+            // An unattributed change stays unattributed however many candidates surround it.
+            candidates: candidateUnknown ? [] : [...candidateModels],
+            candidateUnknown,
             updatedAt: new Date().toISOString(),
           },
           null,
@@ -749,7 +1104,8 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const observeWrite = (
+  /** Observed-write handling against whichever cycle is currently applied (active or swapped-in). */
+  const observeWriteInCycle = (
     tool: string,
     input: unknown,
     model: string | null,
@@ -759,12 +1115,6 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   ): void => {
     const onsetSeq = callId ? onsetByCall.get(callId) : undefined;
     if (callId) onsetByCall.delete(callId);
-    if (armed === "off") {
-      // Disarmed observation exists only to void a remembered approval on a write the
-      // tree scan may never see (ignored directories such as dist).
-      if (dropsRemembered(tool, input)) rememberedApproval = null;
-      return;
-    }
     if (!root || !ownerSession) return;
     const targets = extractMutationPaths(tool, input);
     const receiptTarget = path.join(sessionDir(launchDir, ownerSession), RECEIPT_FILE);
@@ -804,7 +1154,14 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     const project = root;
     const touched = targets
       .filter((target) => target !== "<unknown>" && !isReceiptPath(target))
-      .map((target) => relativeTo(project, path.resolve(launchDir, target)))
+      .map((target) => path.resolve(launchDir, target))
+      // Only files this cycle owns (innermost tracked root) enter it; the wrapper
+      // routes every other owner's files to that owner's cycle.
+      .filter((abs) => {
+        const owner = ownerRootFor(abs);
+        return !owner || samePath(owner, project);
+      })
+      .map((abs) => relativeTo(project, abs))
       // `.git` is ignored by the scan: a tool write there is not a project change.
       .filter((file) => file !== ".." && !file.startsWith("../") && !path.isAbsolute(file) && pathKey(file) !== ".git" && !pathKey(file).startsWith(".git/"));
     if (!touched.length) return;
@@ -816,8 +1173,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       const scanMatches: number[] = [];
       for (let index = mutations.length - 1; index >= 0; index -= 1) {
         const entry = mutations[index];
-        if (entry.fromScan === true && entry.seq > (onsetSeq ?? -1) && pathKey(entry.path) === pathKey(file) &&
-            (entry.model === null || entry.model === "human" || entry.agentAssigned === true)) {
+        if (entry.fromScan === true && entry.seq > (onsetSeq ?? -1) && pathKey(entry.path) === pathKey(file) && entry.model === null) {
           scanMatches.push(index);
         }
       }
@@ -830,7 +1186,6 @@ export default function verdictExtension(pi: ExtensionAPI): void {
           entry.model = model;
           entry.tool = tool;
           entry.fromScan = false;
-          entry.agentAssigned = false;
           for (const index of scanMatches) {
             if (index !== keep) mutations.splice(index, 1);
           }
@@ -847,6 +1202,88 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   };
 
   /**
+   * Route an observed write to its owner cycle(s): the innermost tracked root holding
+   * each file, active or parked, through the exact same in-cycle handling — so a late
+   * write for a parked root preserves a pre-call unattributed record just like the
+   * active root does. A verifier receipt goes to the cycle whose spawn it answers.
+   */
+  const observeWrite = (
+    tool: string,
+    input: unknown,
+    model: string | null,
+    verifier: boolean,
+    parentCallId: string | null,
+    callId: string | null,
+  ): void => {
+    if (armed === "off") {
+      // Disarmed observation exists only to void a remembered approval on a write the
+      // tree scan may never see (ignored directories such as dist).
+      dropsRemembered(tool, input);
+      return;
+    }
+    if (!root || !ownerSession) return;
+    const targets = extractMutationPaths(tool, input);
+    const parkedKeyFor = (owner: string): string | null => {
+      for (const [key, cycle] of parkedRoots) if (cycle.root && samePath(cycle.root, owner)) return key;
+      return null;
+    };
+    if (verifier && parentCallId && parentCallId !== latestVerifierParent && targets.some(isReceiptPath)) {
+      for (const [key, cycle] of parkedRoots) {
+        if (cycle.latestVerifierParent !== parentCallId) continue;
+        const active = captureCycle();
+        const restoreActive = parkActiveForSwap(active);
+        try {
+          applyCycle(cycle);
+          observeWriteInCycle(tool, input, model, verifier, parentCallId, callId);
+          parkedRoots.set(key, captureCycle());
+        } finally {
+          restoreActive();
+          applyCycle(active);
+          writeState(launchDir, ownerSession);
+        }
+        return;
+      }
+    }
+    const parkedKeys = new Set<string>();
+    let hasActiveBucket = targets.length === 0 || targets.some(isReceiptPath);
+    for (const target of targets) {
+      if (target === "<unknown>") {
+        hasActiveBucket = true;
+        continue;
+      }
+      if (isReceiptPath(target)) continue;
+      const owner = ownerRootFor(path.resolve(launchDir, target));
+      if (!owner || samePath(owner, root)) {
+        hasActiveBucket = true;
+        continue;
+      }
+      const key = parkedKeyFor(owner);
+      if (key) parkedKeys.add(key);
+      else hasActiveBucket = true;
+    }
+    if (!parkedKeys.size) {
+      observeWriteInCycle(tool, input, model, verifier, parentCallId, callId);
+      return;
+    }
+    const active = captureCycle();
+    const restoreActive = parkActiveForSwap(active);
+    try {
+      for (const key of parkedKeys) {
+        const parked = parkedRoots.get(key);
+        if (!parked) continue;
+        applyCycle(parked);
+        observeWriteInCycle(tool, input, model, verifier, parentCallId, callId);
+        parkedRoots.set(key, captureCycle());
+      }
+    } finally {
+      restoreActive();
+      applyCycle(active);
+    }
+    if (hasActiveBucket) observeWriteInCycle(tool, input, model, verifier, parentCallId, callId);
+    writeState(launchDir, ownerSession);
+  };
+
+  /**
    * Point the snapshot entry for one observed write at the file's current stamp (or drop
    * it when the write removed the file): the next scan then matches exactly this write,
    * and any later drift is a new, unattributed change. Null snapshot stays null.
@@ -855,6 +1292,9 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     if (!treeSnapshot || !root) return;
     // Ignored directories never enter a scan: refreshing one would phantom-delete next scan.
     if (file.split("/").some(isWalkIgnored)) return;
+    // A descendant tracked root owns this subtree; the enclosing snapshot never holds it.
+    const owner = ownerRootFor(path.resolve(root, file));
+    if (owner && !samePath(owner, root)) return;
     const key = pathKey(file);
     try {
       const stat = fs.statSync(path.join(root, file));
@@ -897,15 +1337,26 @@ export default function verdictExtension(pi: ExtensionAPI): void {
    * Parallel calls on one file share the snapshot until their completions refresh it, so
    * a sibling's earlier completion never reads as an external change to the next onset.
    */
-  const onsetCheck = (tool: string, input: unknown, callId: string): void => {
+  const onsetCheckInCycle = (tool: string, input: unknown, callId: string): void => {
     seq += 1;
     const onsetSeq = seq;
     if (callId) onsetByCall.set(callId, onsetSeq);
     if (armed === "off" || !root || !ownerSession || !treeSnapshot) return;
     const project = root;
-    const files = extractMutationPaths(tool, input)
+    // Explicitly written or approved paths are never transient-filtered here either:
+    // drift landing before this call must survive as its own unattributed record.
+    const explicitHere = new Set(mutations.map((m) => pathKey(m.path)));
+    if (accumulatedApproval && samePath(accumulatedApproval.root, project)) {
+      for (const key of accumulatedApproval.entries.keys()) explicitHere.add(key);
+    }
+    const eligible = extractMutationPaths(tool, input)
       .filter((target) => target !== "<unknown>" && !isReceiptPath(target))
-      .map((target) => relativeTo(project, path.resolve(launchDir, target)))
+      .map((target) => path.resolve(launchDir, target))
+      .filter((abs) => {
+        const owner = ownerRootFor(abs);
+        return !owner || samePath(owner, project);
+      })
+      .map((abs) => relativeTo(project, abs))
       .filter(
         (file) =>
           file !== ".." &&
@@ -915,6 +1366,14 @@ export default function verdictExtension(pi: ExtensionAPI): void {
           !pathKey(file).startsWith(".git/") &&
           scanVisible(file),
       );
+    // Tracked transient candidates are consulted in one batch at this boundary too:
+    // external drift on a tracked log must never be absorbed by this call's write.
+    const transientCands = eligible.filter((file) => isTransientArtifact(file) && !explicitHere.has(pathKey(file)));
+    const tracked = transientCands.length ? trackedBatch(project, transientCands) : null;
+    const files = eligible.filter(
+      (file) =>
+        !isTransientArtifact(file) || explicitHere.has(pathKey(file)) || tracked === null || tracked.has(pathKey(file)),
+    );
     let created = false;
     for (const file of files) {
       if (!snapshotDiffers(file)) continue;
@@ -930,7 +1389,51 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     }
   };
 
-  /** A same-family or author-as-reviewer main review needs Bruno's acceptance for this revision. */
+  /** Onset routing mirrors observeWrite: each owner cycle records its own onset seq. */
+  const onsetCheck = (tool: string, input: unknown, callId: string): void => {
+    if (armed === "off" || !root || !ownerSession) {
+      onsetCheckInCycle(tool, input, callId);
+      return;
+    }
+    const parkedKeys = new Set<string>();
+    let hasActiveBucket = false;
+    for (const target of extractMutationPaths(tool, input)) {
+      if (target === "<unknown>" || isReceiptPath(target)) {
+        hasActiveBucket = true;
+        continue;
+      }
+      const owner = ownerRootFor(path.resolve(launchDir, target));
+      if (!owner || samePath(owner, root)) {
+        hasActiveBucket = true;
+        continue;
+      }
+      for (const [key, cycle] of parkedRoots) {
+        if (cycle.root && samePath(cycle.root, owner)) parkedKeys.add(key);
+      }
+    }
+    if (!parkedKeys.size) {
+      onsetCheckInCycle(tool, input, callId);
+      return;
+    }
+    const active = captureCycle();
+    const restoreActive = parkActiveForSwap(active);
+    try {
+      for (const key of parkedKeys) {
+        const parked = parkedRoots.get(key);
+        if (!parked) continue;
+        applyCycle(parked);
+        onsetCheckInCycle(tool, input, callId);
+        parkedRoots.set(key, captureCycle());
+      }
+    } finally {
+      restoreActive();
+      applyCycle(active);
+    }
+    if (hasActiveBucket) onsetCheckInCycle(tool, input, callId);
+    writeState(launchDir, ownerSession);
+  };
+
+  /** A same-family or author-as-reviewer main review needs operator acceptance for this revision. */
   const fallbackNeedsAccept = (ctx: { models: ModelFacade }, callId: unknown): boolean => {
     try {
       const reviewerId = text(callId) ? mainCalls.get(text(callId) as string) : undefined;
@@ -939,7 +1442,6 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       const reviewerFamily = reviewer ? ctx.models.family(reviewer) : null;
       if (!reviewerFamily) return true;
       for (const mutation of mutations) {
-        if (mutation.model === "human") continue;
         if (mutation.model !== null && reviewerId && mutation.model === reviewerId) return true;
         const author = mutation.model ? ctx.models.resolve(mutation.model) : null;
         const authorFamily = author ? ctx.models.family(author) : null;
@@ -983,6 +1485,27 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     },
   );
 
+  const trackTaskParent = (callId: string): void => {
+    if (!callId) return;
+    observers.track(callId);
+    trackedTaskParents.add(callId);
+  };
+
+  // Running-subagent registry for switch guards: only tracked parents count.
+  pi.events.on("task:subagent:lifecycle", (data: unknown) => {
+    const payload = record(data);
+    const id = text(payload?.id);
+    if (!payload || !id) return;
+    if (payload.status === "started") {
+      const parent = text(payload.parentToolCallId);
+      if (parent && trackedTaskParents.has(parent)) runningSubagents.add(id);
+      return;
+    }
+    if (payload.status === "completed" || payload.status === "failed" || payload.status === "aborted") {
+      runningSubagents.delete(id);
+    }
+  });
+
   pi.on("message_end", (event, ctx) => {
     if (armed === "off" || ctx.sessionManager.getSessionId() !== ownerSession) return;
     const message = event.message;
@@ -1004,7 +1527,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   pi.on("tool_result", (event, ctx) => {
     if (ctx.sessionManager.getSessionId() !== ownerSession || !MUTATING_TOOLS[event.toolName]) return;
     if (armed === "off") {
-      if (!event.isError && dropsRemembered(event.toolName, event.input)) rememberedApproval = null;
+      if (!event.isError) dropsRemembered(event.toolName, event.input);
       return;
     }
     const model = mainCalls.get(event.toolCallId);
@@ -1016,10 +1539,25 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   const collect = (cwd: string, sessionId: string): StampScan | null => {
     if (!root || !treeSnapshot) return null;
     const before = treeSnapshot;
-    const after = scanTree(root);
+    const after = scanOwned(root);
     // A provisional the onset check already recorded for this diff is not duplicated.
-    const escaped = escapedPaths(before, after).filter(
+    // Transient churn is filtered here, at the scan call site — except for paths this
+    // cycle explicitly wrote, whose drift is a real unattributed change.
+    const explicitPaths = new Set(mutations.map((m) => pathKey(m.path)));
+    if (accumulatedApproval && samePath(accumulatedApproval.root, root)) {
+      for (const key of accumulatedApproval.entries.keys()) explicitPaths.add(key);
+    }
+    const rawEscaped = escapedPaths(before, after).filter(
       (file) => !mutations.some((m) => m.fromScan === true && m.model === null && pathKey(m.path) === pathKey(file)),
+    );
+    const transientCands = rawEscaped.filter((file) => isTransientArtifact(file) && !explicitPaths.has(pathKey(file)));
+    const tracked = transientCands.length ? trackedBatch(root, transientCands) : null;
+    const escaped = rawEscaped.filter(
+      (file) =>
+        !isTransientArtifact(file) ||
+        explicitPaths.has(pathKey(file)) ||
+        tracked === null ||
+        tracked.has(pathKey(file)),
     );
     treeSnapshot = after;
     if (!escaped.length) return after;
@@ -1032,10 +1570,292 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     return after;
   };
 
+  const NO_ROOT_GUIDE =
+    "Verdict: no project root is fixed yet, and the user is not the directory service. Discover the project with read-only tools (read, grep, glob, find), then fix the root by delegating with `Project root: <absolute existing dir>` as the first line of each executor task, by arming with /verdict on|once <folder>, or by starting with an edit/write whose absolute destination is inside the project. Read-only work and vault notes never need a root.";
+
+  type Block = { block: true; reason: string };
+
+  /** Whether `abs` lies inside directory `dir` (or is `dir` itself). */
+  const insideDir = (dir: string, abs: string): boolean => {
+    const rel = relativeTo(dir, abs);
+    return rel === "" || (rel !== ".." && !rel.startsWith("../") && !path.isAbsolute(rel));
+  };
+
+  /**
+   * Nearest enclosing repository of `startDir`, or null when the climb first reaches a
+   * vault (`.obsidian`) or the filesystem root: the launch vault folder is never
+   * trusted as a project root, and a marker-less absolute path fixes nothing.
+   */
+  const climbProjectRoot = (startDir: string): string | null => {
+    let dir = path.resolve(startDir);
+    for (;;) {
+      if (fs.existsSync(path.join(dir, ".obsidian"))) return null;
+      if (fs.existsSync(path.join(dir, ".git"))) return dir;
+      const parent = path.dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+  };
+
+  /**
+   * Pin `next` as the session root before execution. Switching parks the current root's
+   * complete cycle and restores the target's parked cycle (revalidated against its disk
+   * by `collect`) or primes a fresh base. Never called for an operator-pinned switch.
+   */
+  const fixRoot = (next: string, cwd: string, sessionId: string): void => {
+    // A folder inside an already tracked root never becomes a root of its own: it
+    // resolves to that enclosing tracked root (keeping its spelling, so the revision
+    // is stable), which stays or becomes active and covers the file.
+    const known = [root, ...[...parkedRoots.values()].flatMap((cycle) => [cycle.root])].find(
+      (candidate): candidate is string => candidate !== null && samePath(candidate, path.resolve(next)),
+    );
+    const target = enclosingForResolution(path.resolve(next), cwd, sessionId) ?? known ?? path.resolve(next);
+    if (root && samePath(root, target)) {
+      if (pinnedBy !== "operator") {
+        pinned = true;
+        pinnedBy = "delegation";
+        pi.appendEntry(ENTRY_TYPE, { mode: armed, root, pinned, pinnedBy });
+        writeState(cwd, sessionId);
+      }
+      return;
+    }
+    // A clean default root is abandoned by narrowing, not parked: nothing was ever
+    // recorded under it, so there is no cycle worth restoring.
+    // Only narrowing inside the default may abandon it; leaving for an outside
+    // project parks it like any other root.
+    const abandonDefault =
+      root !== null &&
+      pinnedBy === null &&
+      mutations.length === 0 &&
+      !rememberedApproval &&
+      !accumulatedApproval &&
+      insideDir(root, target);
+    if (root && !abandonDefault) {
+      // Park even a vanished root: its pending cycle must surface as missing at
+      // turn end, never be discarded silently at the switch.
+      if (fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) collect(cwd, sessionId);
+      parkedRoots.set(pathKey(root), captureCycle());
+    }
+    const key = pathKey(target);
+    const parked = parkedRoots.get(key);
+    if (parked) {
+      parkedRoots.delete(key);
+      const inFlight = [...mainCalls.entries()];
+      applyCycle(parked);
+      // The switching call itself is in flight (its author was registered at
+      // message_end): merging it keeps a destination switch back attributed.
+      for (const [callId, model] of inFlight) {
+        if (!mainCalls.has(callId)) mainCalls.set(callId, model);
+        if (model) candidateModels.add(model);
+        else candidateUnknown = true;
+      }
+      root = target;
+      pinned = true;
+      pinnedBy = "delegation";
+      // Disk drift while parked becomes unattributed here and drops its approval.
+      collect(cwd, sessionId);
+      pi.appendEntry(ENTRY_TYPE, { mode: armed, root, pinned, pinnedBy });
+      writeState(cwd, sessionId);
+      return;
+    }
+    for (const [key, cycle] of [...parkedRoots]) {
+      if (cycle.root && cycle.pinnedBy === null && insideDir(cycle.root, target)) {
+        // Sweep a parked clean default before deciding it may be dropped: a shell
+        // change since it parked is recorded alteration, not cleanliness.
+        const updated = collectParkedCycle(key, cwd, sessionId);
+        if (
+          updated &&
+          updated.mutations.length === 0 &&
+          !updated.rememberedApproval &&
+          !updated.accumulatedApproval
+        ) {
+          parkedRoots.delete(key);
+        }
+      }
+    }
+    baseline({ keepObservers: true, keepInFlight: true });
+    root = target;
+    pinned = true;
+    pinnedBy = "delegation";
+    primeBase();
+    pi.appendEntry(ENTRY_TYPE, { mode: armed, root, pinned, pinnedBy });
+    writeState(cwd, sessionId);
+  };
+
+  /** Why a switch away from the active root must wait, or null when it may park and switch. */
+  const switchBlock = (next: string): string | null => {
+    if (pinnedBy === "operator") {
+      return `Verdict: the project root is pinned to ${root} by the operator; a divergent declaration (${next}) is never accepted. Settle ${root} first, then re-arm with /verdict on|once ${next} for the other project in its own round.`;
+    }
+    if (runningSubagents.size > 0) {
+      return `Verdict: a subagent is still running against ${root}; switching the root to ${next} now would orphan it before its result lands. Let it finish (or settle ${root}), then retry.`;
+    }
+    if (verifierWindow && verifierWindow.end === null) {
+      return `Verdict: the verifier window is still open against ${root}; switching the root to ${next} now would cut its review short. Let it finish, then retry.`;
+    }
+    if (liveRunningJobs().length) {
+      return `Verdict: background work is still running against ${root}; switching the root to ${next} now would orphan it before its first mutation lands. Let it finish (or settle ${root}), then retry.`;
+    }
+    return null;
+  };
+
+  const PROJECT_ROOT_LINE_RE = /^[ \t]*Project root:[ \t]*(\S(?:.*\S)?)[ \t]*$/;
+
+  type TaskDecl = { kind: "valid"; root: string } | { kind: "invalid" } | { kind: "none" };
+
+  /** Classify one executor item by its first line (task text, or first step). */
+  const taskDeclOf = (entry: Record<string, unknown>): TaskDecl => {
+    const steps = Array.isArray(entry.steps) ? entry.steps : [];
+    const raw = entry.task !== undefined ? entry.task : steps.length ? steps[0] : undefined;
+    const value = text(raw);
+    if (value === undefined) return { kind: "none" };
+    const dir = value.split(/\r?\n/, 1)[0]?.match(PROJECT_ROOT_LINE_RE)?.[1]?.trim();
+    if (dir === undefined) return { kind: "none" };
+    if (!path.isAbsolute(dir)) return { kind: "invalid" };
+    const resolved = path.resolve(dir);
+    if (resolved === path.parse(resolved).root) return { kind: "invalid" };
+    return fs.statSync(resolved, { throwIfNoEntry: false })?.isDirectory()
+      ? { kind: "valid", root: resolved }
+      : { kind: "invalid" };
+  };
+
+  /** Fix, confirm or refuse the root a `task` call declares, before any executor runs. */
+  const resolveTaskRoot = (input: unknown, cwd: string, sessionId: string): Block | null => {
+    const args = record(input);
+    const items = args ? (Array.isArray(args.tasks) ? args.tasks : [args]) : [];
+    const decls = items
+      .map((item) => record(item))
+      .filter((entry): entry is Record<string, unknown> => entry !== undefined)
+      .map(taskDeclOf);
+    const hasRoot = Boolean(root && fs.statSync(root, { throwIfNoEntry: false })?.isDirectory());
+    if (decls.some((d) => d.kind === "invalid")) {
+      return {
+        block: true,
+        reason:
+          "Verdict: this task call carries a `Project root:` first line that does not name an existing absolute directory. Fix the line on every executor, or drop it and let the already fixed root bind the call; an invalid declaration never executes unbound.",
+      };
+    }
+    const valid = new Map<string, string>();
+    for (const d of decls) {
+      if (d.kind !== "valid") continue;
+      // A declaration inside an already tracked root binds that outer root.
+      const effective = enclosingForResolution(d.root, cwd, sessionId) ?? d.root;
+      valid.set(pathKey(effective), effective);
+    }
+    if (valid.size > 1) {
+      return {
+        block: true,
+        reason: `Verdict: this task call names several project roots (${[...valid.values()].join(", ")}). Separate them: one root per delegation round, settled before the next starts. Discover which project each piece belongs to with read-only tools; do not mix roots in one call.`,
+      };
+    }
+    if (valid.size === 0) {
+      if (hasRoot) return null;
+      return { block: true, reason: `${NO_ROOT_GUIDE} This task call carried no valid \`Project root:\` first line.` };
+    }
+    let next = "";
+    for (const value of valid.values()) next = value;
+    if (hasRoot && root && samePath(root, next)) {
+      if (!pinned) {
+        pinned = true;
+        pinnedBy = "delegation";
+        pi.appendEntry(ENTRY_TYPE, { mode: armed, root, pinned, pinnedBy });
+        writeState(cwd, sessionId);
+      }
+      return null;
+    }
+    // A divergent declaration binds the whole batch: silent executors may not ride
+    // along on a switch (or a default root) they never declared.
+    if (hasRoot && decls.some((d) => d.kind === "none")) {
+      return {
+        block: true,
+        reason: `Verdict: one executor declares ${next} but another in this batch carries no \`Project root:\` line. Every executor must declare the same root as its first line before any of them runs; add the line to each, then retry.`,
+      };
+    }
+    if (!hasRoot) {
+      // No root is fixed yet: every executor in the batch must declare this same root.
+      // One declared plus one silent would let the silent one run without a bond.
+      if (decls.some((d) => d.kind === "none")) {
+        return {
+          block: true,
+          reason: `Verdict: one executor declares ${next} but another in this batch carries no \`Project root:\` line. Every executor must declare the same root as its first line before any of them runs; add the line to each, then retry.`,
+        };
+      }
+      fixRoot(next, cwd, sessionId);
+      return null;
+    }
+    const refused = switchBlock(next);
+    if (refused) return { block: true, reason: refused };
+    fixRoot(next, cwd, sessionId);
+    return null;
+  };
+
+  /**
+   * Fix or refuse the root for a direct mutating call from its absolute destinations,
+   * before the write runs. Destinations inside the launch vault fix nothing and stay
+   * free; explicit writes are still recorded by the observed-write path afterwards.
+   */
+  const resolveToolRoot = (tool: string, input: unknown, cwd: string, sessionId: string): Block | null => {
+    const targets = extractMutationPaths(tool, input).filter(
+      (target) => target !== "<unknown>" && !isReceiptPath(target),
+    );
+    const candidates = new Map<string, string>();
+    let outsideWithoutRoot = false;
+    let sawCurrentRoot = false;
+    for (const target of targets) {
+      const abs = path.resolve(launchDir, target);
+      // Relative destinations resolve against the launch directory: inside the fixed
+      // root they vote for it, so a mixed relative+absolute patch cannot switch away.
+      if (!path.isAbsolute(target) && !root) continue;
+      // Every destination votes by its owner: the innermost tracked root holding
+      // it (a parked outer root included), else the climb from its folder.
+      const climbed = enclosingForResolution(abs, cwd, sessionId) ?? climbProjectRoot(path.dirname(abs));
+      if (climbed) {
+        if (root && samePath(root, climbed)) sawCurrentRoot = true;
+        else candidates.set(pathKey(climbed), climbed);
+      } else if (root && insideDir(root, abs)) {
+        // Inside a clean default root but in no inner repository: the destination
+        // does not narrow, so it still votes for the current root — a patch mixing
+        // it with another project names both roots and is refused.
+        sawCurrentRoot = true;
+      } else if (!insideDir(launchDir, abs)) {
+        outsideWithoutRoot = true;
+      }
+    }
+    if (candidates.size > 1 || (sawCurrentRoot && candidates.size === 1)) {
+      return {
+        block: true,
+        reason: `Verdict: this call's destinations span several project roots (${[...(sawCurrentRoot && root ? [root] : []), ...candidates.values()].join(", ")}). Separate them into one call per project, settled in its own round.`,
+      };
+    }
+    if (candidates.size === 1) {
+      let next = "";
+      for (const value of candidates.values()) next = value;
+      if (!root) {
+        fixRoot(next, cwd, sessionId);
+        return null;
+      }
+      const refused = switchBlock(next);
+      if (refused) return { block: true, reason: refused };
+      fixRoot(next, cwd, sessionId);
+      return null;
+    }
+    if (!root && outsideWithoutRoot) {
+      return {
+        block: true,
+        reason: `${NO_ROOT_GUIDE} This destination is absolute but enclosed by no repository, so it fixes no root by itself.`,
+      };
+    }
+    return null;
+  };
+
   const evaluate = (ctx: { cwd: string; models: ModelFacade }, sessionId: string): GateResult => {
     const authors = new Set(mutations.map((mutation) => mutation.model));
     if (authors.has(null)) {
-      return { ok: false, code: "unknown-author", detail: "unattributed changes require confirmation from the user" };
+      return {
+        ok: false,
+        code: "unknown-author",
+        detail: "unattributed changes have no confirmed author; they can be reviewed but never verified",
+      };
     }
     // The receipt on disk is never read here: only the content captured on the verifier's
     // own write can approve, so rewriting the file afterwards cannot forge a pass.
@@ -1085,7 +1905,6 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       const verifier = reviewer ? ctx.models.family(reviewer) : null;
       if (!verifier) return { ok: false, code: "unknown-verifier", detail: "no identified verifier wrote this receipt" };
       for (const id of authors) {
-        if (id === "human") continue;
         const model = id && ctx.models.resolve(id);
         const result = applyFamilyVeto(gate, { author: model ? ctx.models.family(model) : null, verifier });
         if (!result.ok) return result;
@@ -1122,6 +1941,8 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     mainReview:
       fallbackReview !== null && mutations.length > 0 && fallbackReview.revision === revisionFor(sessionId),
     paths: [],
+    pinned,
+    pinnedBy,
     ...extra,
   });
 
@@ -1136,7 +1957,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     let scanned: StampScan | null = null;
     if (armed !== "off") {
       scanned = collect(launchDir || liveCwd, sessionId);
-      if (!scanned && root) scanned = scanTree(root);
+      if (!scanned && root) scanned = scanOwned(root);
     }
     let approved: RememberedApproval | null = null;
     if (rememberedApproval) {
@@ -1145,8 +1966,8 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         rememberedApproval = null;
         accumulatedApproval = null;
       } else {
-        scanned ??= scanTree(prev.root);
-        if (stampChanged(prev.scan, scanned)) {
+        scanned ??= scanOwned(prev.root);
+        if (stampChanged(prev.scan, scanned, rememberedKeep(prev.root, prev.scan, scanned))) {
           rememberedApproval = null;
           // Accumulated paths stay: their own stamps decide at the next query or approval.
           // No snapshot hand-off needed: the approved base was seeded at approval, so
@@ -1156,9 +1977,15 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         }
       }
     }
-    if (armed === "off" && !approved) return respondWith("off", "verdict is off and no approval is remembered");
-    if (!root || ambiguous) {
-      return respondWith("needs-project", !root ? "no project root selected" : "project root is ambiguous");
+    // A swapped-in parked cycle can carry mutations while off (once disarmed by another
+    // root); those still evaluate below instead of hiding behind "off".
+    if (armed === "off" && mutations.length && root) scanned ??= scanOwned(root);
+    if (armed === "off" && !approved && mutations.length === 0) return respondWith("off", "verdict is off and no approval is remembered");
+    if (!root) {
+      return respondWith(
+        "needs-project",
+        "no project root selected: fix one with a `Project root:` task line, an absolute-destination edit, a restored session, or /verdict on|once <folder>",
+      );
     }
     const running = liveRunningJobs();
     if (running.length) {
@@ -1185,13 +2012,31 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     if (!liveModels) throw new Error("verdict query has no live model context");
     const gate = evaluate({ cwd: liveCwd || launchDir, models: liveModels }, sessionId);
     if (gate.ok) {
+      // Defense in depth while off: no collect ran, so a receipt alone must never
+      // answer verified — the disk must still match the review photograph.
+      if (armed === "off") {
+        scanned ??= root ? scanOwned(root) : null;
+        const keep = new Set([...mutations.map((mutation) => pathKey(mutation.path)), ...(root ? approvedKeepPaths(root) ?? [] : [])]);
+        if (!root || !reviewedStamps || !scanned || stampChanged(reviewedStamps, scanned, keep)) {
+          return respondWith("pending", "disk differs from the review photograph; a receipt alone does not revalidate while verdict is off");
+        }
+      }
       return respondWith("verified", `verified revision ${revisionFor(sessionId)}`, {
         paths: [
           ...mergedApprovalPaths(accumulatedApproval, mutations.map((mutation) => mutation.path), scanned, root).values(),
         ].map((entry) => entry.path),
       });
     }
+    // Unattributed changes never authorize publishing; whether they read pending or
+    // unverified depends solely on the one-review ask/attempt state below.
     if (blocks >= MAX_BLOCKS) return respondWith("unverified", gate.detail);
+    if (gate.code === "unknown-author") {
+      // Reading the query never consumes the one review: pending until it was asked
+      // (at turn end) or attempted, unverified from then on, without insisting.
+      return reviewAttempted()
+        ? respondWith("unverified", gate.detail)
+        : respondWith("pending", `${gate.detail}; a single normal review may still be requested at turn end`);
+    }
     return respondWith(
       "pending",
       fallbackReview
@@ -1207,16 +2052,61 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     const sessionId = text(payload?.sessionId);
     if (!payload || payload.version !== 1 || !sessionId || typeof payload.respond !== "function") return;
     if (subInstance || !ownerSession || sessionId !== ownerSession) return;
+    const requested = text(payload.root);
     let response: VerdictQueryResponse;
-    try {
-      response = buildQueryResponse(sessionId);
-    } catch (error) {
-      response = baseQueryResponse(
-        sessionId,
-        "error",
-        error instanceof Error ? error.message : String(error),
-        { mainReview: false },
-      );
+    if (requested !== undefined) {
+      const asked = path.resolve(launchDir || liveCwd, requested);
+      // A folder inside a tracked root answers for that enclosing root, never for
+      // a root of its own; the response carries the enclosing root.
+      const target = ownerRootFor(asked) ?? asked;
+      const parkedTarget = parkedRoots.get(pathKey(target));
+      if (parkedTarget && vanishedApprovedClean(parkedTarget, pathKey(target))) parkedRoots.delete(pathKey(target));
+      if (root && samePath(root, target)) {
+        try {
+          response = buildQueryResponse(sessionId);
+        } catch (error) {
+          response = baseQueryResponse(sessionId, "error", error instanceof Error ? error.message : String(error), { mainReview: false });
+        }
+      } else if (parkedRoots.has(pathKey(target))) {
+        // Answer for the parked root from its own cycle: swap in, build, swap back.
+        const active = captureCycle();
+        const parked = parkedRoots.get(pathKey(target)) as RootCycle;
+        // The active cycle joins the parked map for this answer only, so ownership
+        // checks see every tracked root; any prior entry is restored in `finally`.
+        const restoreActive = parkActiveForSwap(active);
+        try {
+          applyCycle(parked);
+          try {
+            response = buildQueryResponse(sessionId);
+          } catch (error) {
+            response = baseQueryResponse(sessionId, "error", error instanceof Error ? error.message : String(error), { mainReview: false });
+          }
+          parkedRoots.set(pathKey(target), captureCycle());
+        } finally {
+          restoreActive();
+          applyCycle(active);
+          writeState(launchDir || liveCwd, sessionId);
+        }
+      } else {
+        // Never tracked: answer for that root alone, never with another project's data.
+        response = baseQueryResponse(
+          sessionId,
+          armed === "off" ? "off" : "clean",
+          armed === "off" ? "verdict is off and this root was never tracked" : "armed with no tracked changes for this root",
+          { root: asked, revision: null, changes: 0, authors: [], verifier: null, reviewer: null, independent: false, mainReview: false, paths: [], pinned: false, pinnedBy: null },
+        );
+      }
+    } else {
+      try {
+        response = buildQueryResponse(sessionId);
+      } catch (error) {
+        response = baseQueryResponse(
+          sessionId,
+          "error",
+          error instanceof Error ? error.message : String(error),
+          { mainReview: false },
+        );
+      }
     }
     try {
       (payload.respond as VerdictQueryPayload["respond"])(response);
@@ -1225,8 +2115,81 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     }
   });
 
+  // Synchronous health handshake for the same session's main instance only: it reads
+  // in-memory binding state and nothing else — no scan, no state file, no entry, no
+  // approval, no `once` spend. Malformed or foreign requests are ignored silently;
+  // silence never proves absence, only that no compatible answer arrived.
+  pi.events.on(HEALTH_CHANNEL, (data: unknown) => {
+    const payload = record(data);
+    const sessionId = text(payload?.sessionId);
+    if (!payload || payload.version !== 1 || !sessionId || typeof payload.respond !== "function") return;
+    if (subInstance || !ownerSession || sessionId !== ownerSession) return;
+    try {
+      (payload.respond as VerdictHealthPayload["respond"])({
+        version: 1,
+        sessionId,
+        mode: armed,
+        root: root ?? null,
+        pinned,
+        pinnedBy,
+        roots: [
+          ...(root ? [{ root, state: "active" as const }] : []),
+          ...[...parkedRoots.values()].flatMap((parked) =>
+            parked.root ? [{ root: parked.root, state: "parked" as const }] : [],
+          ),
+        ],
+      });
+    } catch {
+      // The caller's callback failed; the bus contains listener throws either way.
+    }
+  });
+
+  /** One synchronous `maestro:health` probe for this session; null = absent or incompatible. */
+  const probeMaestro = (sessionId: string): VerdictHealthResponse | null => {
+    const found: VerdictHealthResponse[] = [];
+    try {
+      pi.events.emit(MAESTRO_HEALTH_CHANNEL, {
+        version: 1,
+        sessionId,
+        respond: (answer: unknown) => {
+          const body = record(answer);
+          const mode = text(body?.mode);
+          if (
+            !body ||
+            body.version !== 1 ||
+            text(body.sessionId) !== sessionId ||
+            (mode !== "off" && mode !== "once" && mode !== "on") ||
+            !(body.root === null || typeof body.root === "string") ||
+            typeof body.pinned !== "boolean"
+          ) {
+            return;
+          }
+          const by = text(body.pinnedBy);
+          found.push({
+            version: 1,
+            sessionId,
+            mode,
+            root: body.root as string | null,
+            pinned: body.pinned,
+            // An old Verdict without `pinnedBy` counts as operator-pinned when pinned.
+            pinnedBy: by === "operator" || by === "delegation" ? by : body.pinned ? "operator" : null,
+            roots: list(body.roots).flatMap((entry) => {
+              const item = record(entry);
+              const entryRoot = text(item?.root);
+              const state = text(item?.state);
+              return entryRoot && (state === "active" || state === "parked") ? [{ root: entryRoot, state }] : [];
+            }),
+          });
+        },
+      });
+    } catch {
+      return found[0] ?? null;
+    }
+    return found[0] ?? null;
+  };
+
   pi.registerCommand("verdict", {
-    description: "Runtime verification gate: on, once, off, reset, status",
+    description: "Runtime verification gate: on, once, off, reset, status, doctor",
     handler: async (args, ctx) => {
       captureLive(ctx);
       const request = String(args || "").trim();
@@ -1256,9 +2219,10 @@ export default function verdictExtension(pi: ExtensionAPI): void {
           ctx.ui.notify("Verdict: provide an existing absolute project directory.", "error");
           return;
         }
-        pinned = Boolean(folder);
-        ambiguous = !pinned && suggested.length > 1;
-        root = folder ? path.resolve(folder) : ambiguous ? null : suggested[0] ?? defaultRoot(ctx.cwd);
+        const keptRoot = root && fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() ? root : null;
+        pinned = Boolean(folder) || (keptRoot !== null && pinned);
+        pinnedBy = folder ? "operator" : keptRoot !== null && pinned ? pinnedBy : null;
+        root = folder ? path.resolve(folder) : (keptRoot ?? defaultRoot(ctx.cwd));
         applyMode(command);
         launchDir = ctx.cwd;
         ownerSession = ctx.sessionManager.getSessionId();
@@ -1268,7 +2232,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         writeState(ctx.cwd, ownerSession);
         ctx.ui.setStatus("verdict", `[verdict:${command}]`);
         ctx.ui.notify(
-          `Verdict armed (${command}). ${root ? `Project: ${root}` : "Send the absolute project directory before working."}`,
+          `Verdict armed (${command}). ${root ? `Project: ${root}` : "No project fixed yet: discover locally, delegate with a `Project root:` line, or start with an absolute-destination edit."}`,
           "info",
         );
         return;
@@ -1276,14 +2240,123 @@ export default function verdictExtension(pi: ExtensionAPI): void {
 
       if (command === "reset") {
         baseline();
+        parkedRoots.clear();
         primeBase();
         if (armed !== "off" && ownerSession) writeState(ctx.cwd, ownerSession);
         ctx.ui.notify("Verdict: revision baseline cleared.", "info");
         return;
       }
 
+      if (command === "doctor") {
+        // Read-only diagnostics: works in any mode (including off), spends no `once`,
+        // writes no state and never reads the receipt or the model catalog directly.
+        const ctxSessionId = ctx.sessionManager.getSessionId();
+        if (ownerSession && ctxSessionId !== ownerSession) {
+          // Another session owns the binding: never display its root/authors, never
+          // probe Maestro under its id, and never mutate that session from here.
+          ctx.ui.notify(
+            `Verdict doctor: indisponível nesta sessão (${ctxSessionId}). O vínculo ativo do Verdict pertence a outra sessão deste processo. Rode /verdict doctor na sessão que armou o Verdict (após o session_start dela). Nada foi alterado.`,
+            "info",
+          );
+          return;
+        }
+        const sessionId = ownerSession ?? ctxSessionId;
+        const families = modelFamilies(ctx.models);
+        const labelOf = (read: () => unknown): string | null => {
+          try {
+            return modelLabelOf(read());
+          } catch {
+            return null;
+          }
+        };
+        const mainLabel = labelOf(() => ctx.models.current());
+        const verifierLabel = labelOf(() => ctx.models.resolve(VERIFIER_ROLE));
+        // Conflict is judged on observed authors of this revision, never on the
+        // principal alone: a subagent author of the verifier's family still conflicts.
+        const authorLines: string[] = [];
+        const conflicts: string[] = [];
+        for (const author of distinctAuthors(mutations).filter((id) => id !== "unknown")) {
+          let family: string | null = null;
+          try {
+            const resolved = ctx.models.resolve(author);
+            family = resolved ? ctx.models.family(resolved) : null;
+          } catch {
+            family = null;
+          }
+          authorLines.push(`${author} (família ${family ?? "<desconhecida>"})`);
+          if (family && families.verifier && family === families.verifier) conflicts.push(author);
+        }
+        const unattributed = mutations.some((mutation) => mutation.model === null);
+        let rootValid = false;
+        let rootInaccessible = false;
+        if (root) {
+          try {
+            rootValid = fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() === true;
+          } catch {
+            // Any stat failure (EACCES, invalid path, …): the cause is unknown, so
+            // report the root as unavailable without attributing it, and finish.
+            rootInaccessible = true;
+          }
+        }
+        const maestro = probeMaestro(sessionId);
+        const issues: string[] = [];
+        if (!families.verifier) {
+          issues.push(
+            `@verifier não resolve: adicione verifier em modelRoles no config.yml e instale agents/verifier.md`,
+          );
+        }
+        if (root && rootInaccessible) {
+          issues.push(
+            `raiz indisponível (falha ao consultar pasta): verifique caminho e acesso de ${root} ou rode /verdict on|once <pasta absoluta existente e acessível>`,
+          );
+        } else if (root && !rootValid) {
+          issues.push(`raiz inválida: rode /verdict on|once <pasta absoluta existente>`);
+        }
+        if (armed !== "off" && !root) {
+          issues.push(
+            `sem raiz fixada: fixe com a primeira linha Project root: <pasta> numa task, com /verdict on|once <pasta>, ou com um edit/write absoluto dentro do repositório`,
+          );
+        }
+        if (conflicts.length) {
+          issues.push(`conflito autor/verificador (${conflicts.join(", ")}): configure @verifier de outra família`);
+        }
+        ctx.ui.notify(
+          [
+            `Verdict doctor:`,
+            `mode: ${armed} (sessão ${sessionId})`,
+            `raiz: ${
+              root
+                ? `${root} — ${rootValid ? "válida" : rootInaccessible ? "indisponível (falha ao consultar pasta)" : "INVÁLIDA (não existe ou não é diretório)"}; pinned: ${pinned ? "sim" : "não"}; pinnedBy: ${pinnedBy ?? "null"}`
+                : "<não selecionada>"
+            }`,
+            `modelo principal efetivo: ${mainLabel ?? "<não resolvido>"} (família ${families.author ?? "<desconhecida>"}) — resolução local; não é autenticação nem prova de autoria`,
+            `verifier (${VERIFIER_ROLE}): ${verifierLabel ?? "<não resolvido>"} (família ${families.verifier ?? "<desconhecida>"}) — resolução local; não é autenticação`,
+            `autores observados: ${authorLines.join(", ") || "<nenhum>"}`,
+            `raízes guardadas: ${[...parkedRoots.values()].flatMap((parked) => (parked.root ? [`${parked.root} (parked, mudanças ${parked.mutations.length})`] : [])).join(", ") || "<nenhuma>"}`,
+            ...(unattributed ? [`atenção: há mudanças sem autor confirmado nesta revisão`] : []),
+            ...(conflicts.length
+              ? [
+                  `CONFLITO de família: ${conflicts.join(", ")} compartilha a família ${families.verifier} com o verificador configurado; o gate reprovará como não independente. Ação: configure @verifier de outra família que a dos autores observados.`,
+                ]
+              : []),
+            maestro
+              ? `maestro: presente nesta sessão (mode ${maestro.mode}, root ${maestro.root ?? "null"}, pinned ${maestro.pinned ? "sim" : "não"})`
+              : `maestro: indisponível/incompatível nesta sessão (parceiro opcional; o Verdict funciona sem ele). Ação, se quiser a comunicação: instale/ative a extensão omp-maestro na mesma sessão e rode /verdict doctor de novo.`,
+            `prontidão: ${
+              issues.length
+                ? `pendências — ${issues.join("; ")}`
+                : armed === "off"
+                  ? "pronto para armar com /verdict on|once"
+                  : "pronto"
+            }`,
+          ].join("\n"),
+          "info",
+        );
+        return;
+      }
+
       if (command !== "status") {
-        ctx.ui.notify(`Verdict: unknown argument "${command}". Use on, once, off, reset, or status.`, "info");
+        ctx.ui.notify(`Verdict: unknown argument "${command}". Use on, once, off, reset, status, or doctor.`, "info");
         return;
       }
 
@@ -1294,10 +2367,13 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       ctx.ui.notify(
         [
           `Verdict: ${armed}`,
-          `project: ${ambiguous ? "<ambiguous>" : root ?? "<not selected>"}`,
+          `project: ${root ?? "<not selected>"}`,
+          `pinnedBy: ${pinnedBy ?? "<none>"}`,
+          `parked roots: ${[...parkedRoots.values()].flatMap((parked) => (parked.root ? [`${parked.root} (parked, changes ${parked.mutations.length})`] : [])).join(", ") || "<none>"}`,
           `revision: ${mutations.length === 0 ? "<clean>" : revisionFor(ownerSession ?? "")}`,
           `changes: ${mutations.length}`,
           `authors: ${statusAuthors.join(", ") || "<none>"}`,
+          `candidates: ${candidateUnknown ? "<unidentified emitter>" : [...candidateModels].join(", ") || "<none>"}`,
           `verifier: ${verifierModel ?? "<not observed>"}`,
           `blocks: ${blocks}/${MAX_BLOCKS}`,
           `outcome: ${outcome}`,
@@ -1326,7 +2402,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
           ctx.sessionManager.getSessionId() === ownerSession &&
           String(event.toolName ?? "") === "task"
         ) {
-          observers.track(String(event.toolCallId ?? ""));
+          trackTaskParent(String(event.toolCallId ?? ""));
         }
         return;
       }
@@ -1334,13 +2410,19 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       const sessionId = ctx.sessionManager.getSessionId();
       if (ctx.agent?.kind === "sub" || sessionId !== ownerSession) return;
       const tool = String(event.toolName ?? "");
-      if (!root || ambiguous || !fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
-        if (tool === "ask" || tool === "todo") return;
-        return { block: true, reason: "Verdict: ask for one absolute project directory before working. Do not guess." };
+      // Innocent queries never need a root, in any folder, armed or not.
+      if (READONLY_TOOLS[tool] === true && tool !== "task") return;
+      if (tool === "task") {
+        const refused = resolveTaskRoot(event.input, ctx.cwd, sessionId);
+        if (refused) return refused;
+      }
+      if (MUTATING_TOOLS[tool] === true) {
+        const refused = resolveToolRoot(tool, event.input, ctx.cwd, sessionId);
+        if (refused) return refused;
       }
       if (treeSnapshot === null) primeBase();
       if (MUTATING_TOOLS[tool] === true) onsetCheck(tool, event.input, String(event.toolCallId ?? ""));
-      if (tool === "task") observers.track(event.toolCallId);
+      if (tool === "task") trackTaskParent(event.toolCallId);
       if (tool === "task" && mentionsVerifier(event.input)) {
         if (verifierSpawnCount(event.input) > 1) {
           return {
@@ -1348,76 +2430,10 @@ export default function verdictExtension(pi: ExtensionAPI): void {
             reason: "Verdict: one verifier per revision. Spawn a single verifier task and retry.",
           };
         }
-        let scanned = collect(ctx.cwd, sessionId);
-        if (mutations.some((item) => item.model === null && item.tool !== "filesystem")) {
-          return { block: true, reason: "Verdict: an AI write has no identifiable model. Investigate before verification." };
-        }
-        const unknown = mutations.filter((mutation) => mutation.model === null);
-        if (unknown.length) {
-          const files = [...new Set(unknown.map((mutation) => mutation.path))];
-          // Declining answers only the set that was shown; newly appeared files may be asked again.
-          const unknownKey = unknown.map((item) => item.seq).sort((a, b) => a - b).join(",");
-          if (!declinedKeys.has(unknownKey) && ctx.hasUI) {
-            declinedKeys.add(unknownKey);
-            const candidates = agentCandidates(unknown);
-            const options = [
-              {
-                label: UNKNOWN_AUTHOR_LABELS.human,
-                description: `Você fez pessoalmente todas estas alterações em ${root}?\n${files.join("\n")}`,
-              },
-              ...(candidates
-                ? [
-                    {
-                      label: UNKNOWN_AUTHOR_LABELS.agent,
-                      description: `Um agente desta sessão fez estas alterações. Autores candidatos: ${candidates.join(", ")}.`,
-                    },
-                  ]
-                : []),
-              { label: UNKNOWN_AUTHOR_LABELS.cancel, description: "Não atribuir autoria; a verificação bloqueia." },
-            ];
-            // `select` resolves to the chosen label, or undefined when dismissed/cancelled.
-            const choice = await ctx.ui.select("Verdict: autoria desconhecida — quem fez estas alterações?", options);
-            if (
-              (choice === UNKNOWN_AUTHOR_LABELS.human || choice === UNKNOWN_AUTHOR_LABELS.agent) &&
-              ownerSession === sessionId &&
-              unknown.every((item) => mutations.includes(item))
-            ) {
-              if (choice === UNKNOWN_AUTHOR_LABELS.human) {
-                // An event landing during the dialog may have attributed an item already; only
-                // entries still unattributed scan records may become human.
-                for (const item of unknown) {
-                  if (item.model === null && item.tool === "filesystem") item.model = "human";
-                }
-              } else if (candidates) {
-                // One contribution per candidate reuses revision, state, status, query and
-                // remembered approval; a late attributed event replaces every copy at once.
-                for (const item of unknown) {
-                  if (item.model !== null || item.tool !== "filesystem") continue;
-                  item.model = candidates[0];
-                  item.agentAssigned = true;
-                  for (const extra of candidates.slice(1)) {
-                    mutations.push({
-                      seq: item.seq,
-                      tool: item.tool,
-                      path: item.path,
-                      model: extra,
-                      fromScan: true,
-                      agentAssigned: true,
-                    });
-                  }
-                }
-              }
-              if (choice === UNKNOWN_AUTHOR_LABELS.human || candidates) {
-                declinedKeys.delete(unknownKey);
-                writeState(ctx.cwd, sessionId);
-                scanned = collect(ctx.cwd, sessionId) ?? scanned;
-              }
-            }
-          }
-          if (mutations.some((item) => item.model === null)) {
-            return { block: true, reason: "Verdict: authorship not confirmed. Stop and request operator investigation." };
-          }
-        }
+        const scanned = collect(ctx.cwd, sessionId);
+        // Unattributed changes are reviewed like any other: the candidates recorded in
+        // the state file are leads for the verifier, never confirmed authors, and the
+        // gate settles them unverified instead of questioning the operator.
         if (!writeState(ctx.cwd, sessionId)) {
           return { block: true, reason: "Verdict could not publish its state file; verification cannot start." };
         }
@@ -1430,6 +2446,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         // The collect scan at spawn is the photograph the receipt will approve;
         // state writes after it land under the receipt prefix, which stamps ignore.
         reviewedStamps = scanned ?? treeSnapshot;
+        reviewAttemptedRevision = revisionFor(sessionId);
         latestVerifierParent = text(event.toolCallId);
         lastVerifierAt = Date.now();
         const input = record(event.input);
@@ -1448,7 +2465,12 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         };
         return { input: Array.isArray(input?.tasks) ? { ...input, tasks: input.tasks.map(bind) } : bind(input) };
       }
-      if (MUTATING_TOOLS[tool] !== true) return;
+      if (MUTATING_TOOLS[tool] !== true) {
+        if (!root || !fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
+          return { block: true, reason: NO_ROOT_GUIDE };
+        }
+        return;
+      }
 
       const targeted = extractMutationPaths(tool, event.input);
       // Only the verifier writes the receipt. In the owning session, refuse instead of
@@ -1464,6 +2486,15 @@ export default function verdictExtension(pi: ExtensionAPI): void {
           samePath(receiptTarget, path.resolve(launchDir, targeted[0]));
         if (!mainFallback) {
           return { block: true, reason: `${RECEIPT_DIR}/ is written by the ${VERIFIER_AGENT} subagent, not by this session` };
+        }
+        // Unattributed changes can never settle verified, so a fallback acceptance
+        // here would be theater: refuse before any dialog, whatever the families.
+        if (mutations.some((mutation) => mutation.model === null)) {
+          return {
+            block: true,
+            reason:
+              "Verdict: this revision has unattributed changes, so no main-session review can settle it as verified. The fallback receipt would be useless; receipt write blocked before any acceptance dialog. Let the turn settle unverified after the verifier attempt.",
+          };
         }
         const reviewerId = text(event.toolCallId) ? mainCalls.get(text(event.toolCallId) as string) : undefined;
         if (!reviewerId) {
@@ -1493,11 +2524,167 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         fallbackIndependent = !needsAccept;
         acceptedFallbackRevision = revisionFor(sessionId);
       }
+      // No fixed root: launch-folder notes and device targets pass unobserved; any
+      // other destination must fix a root first (see resolveToolRoot).
+      if (!root || !fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
+        const files = targeted.filter((target) => target !== "<unknown>");
+        const escapesLaunch =
+          targeted.includes("<unknown>") ||
+          (files.length > 0 && !files.every((target) => insideDir(launchDir, path.resolve(launchDir, target))));
+        if (escapesLaunch) return { block: true, reason: NO_ROOT_GUIDE };
+        return;
+      }
     } catch (error) {
       pi.logger.warn("[verdict] mutation observation failed", error);
       return { block: true, reason: "Verdict could not observe this call. Check the selected project directory." };
     }
   });
+
+  type ParkedPending = { root: string; paths: string[]; terminal: boolean; missing: boolean };
+
+  /**
+   * An approved, unpending root whose folder vanished exits tracking silently — but
+   * only when no other tracked root contains it: with an enclosing tracked root the
+   * deletion is that root's unreviewed alteration and settles as missing instead.
+   */
+  const vanishedApprovedClean = (cycle: RootCycle, selfKey: string): boolean =>
+    cycle.mutations.length === 0 &&
+    cycle.rememberedApproval !== null &&
+    !!cycle.root &&
+    fs.statSync(cycle.root, { throwIfNoEntry: false })?.isDirectory() !== true &&
+    !trackedRootList().some((other) => !samePath(other, cycle.root as string) && insideDir(other, cycle.root as string));
+
+  /**
+   * Parked roots whose changes are not approved: swap each in, collect its disk and
+   * evaluate its own receipt/remembered approval, then restore the active cycle.
+   * A clean parked root (no mutations, approval still matching disk) is not pending.
+   * The active cycle joins the parked map for the sweep so scans/ownership see every
+   * tracked root; each cycle's mutations stay its own — ownership (innermost tracked
+   * root) alone decides which cycle a file's changes belong to. A revision with
+   * unattributed changes whose single review was already asked/attempted is terminal;
+   * a root whose folder no longer exists is missing. Both settle without asking the
+   * model to return, unless a revisable pending root also blocks (handled at stop).
+   */
+  const parkedPendingRoots = (ctx: { cwd: string; models: ModelFacade }, sessionId: string): ParkedPending[] => {
+    if (!parkedRoots.size) return [];
+    const active = captureCycle();
+    const pending: ParkedPending[] = [];
+    const restoreActive = parkActiveForSwap(active);
+    try {
+      for (const [key, parked] of [...parkedRoots]) {
+        if (active.root && samePath(parked.root ?? "", active.root)) continue;
+        applyCycle(parked);
+        const parkedRoot = parked.root;
+        const missing = !parkedRoot || fs.statSync(parkedRoot, { throwIfNoEntry: false })?.isDirectory() !== true;
+        if (missing) {
+          if (parkedRoot && vanishedApprovedClean(parked, key)) {
+            parkedRoots.delete(key);
+            continue;
+          }
+          const hadFiles = treeSnapshot !== null && treeSnapshot.size > 0;
+          if ((mutations.length || hadFiles) && parkedRoot) pending.push({ root: parkedRoot, paths: [], terminal: false, missing: true });
+          continue;
+        }
+        collect(ctx.cwd, sessionId);
+        const roots = trackedRootList();
+        const effective = mutations.filter((mutation) => {
+          const owner = ownerRootFor(path.resolve(parkedRoot as string, mutation.path), roots);
+          return !owner || samePath(owner, parkedRoot as string);
+        });
+        let approved: boolean;
+        if (mutations.length === 0) {
+          approved = rememberedIfValid() !== null;
+        } else {
+          approved = effective.length === 0 || evaluate(ctx, sessionId).ok;
+        }
+        const terminal = !approved && effective.some((mutation) => mutation.model === null) && reviewAttempted();
+        const paths = [...new Set(effective.map((mutation) => mutation.path))];
+        parkedRoots.set(key, captureCycle());
+        if (!approved && effective.length > 0) pending.push({ root: parkedRoot as string, paths, terminal, missing: false });
+      }
+    } finally {
+      restoreActive();
+      applyCycle(active);
+      if (ownerSession) writeState(ctx.cwd, sessionId);
+    }
+    return pending;
+  };
+
+  /**
+   * Promote each parked root approved by its own receipt to a remembered approval,
+   * exactly as the active root is promoted at an approving stop (review photograph,
+   * accumulated paths, mutations cleared, this stop's scan as the new base), so a
+   * later per-root query revalidates by disk instead of replaying the receipt —
+   * including after a `once` disarm. Call only once the combined stop approves.
+   */
+  const promoteApprovedParked = (ctx: { cwd: string; models: ModelFacade }, sessionId: string): void => {
+    if (!parkedRoots.size) return;
+    const active = captureCycle();
+    const restoreActive = parkActiveForSwap(active);
+    try {
+      for (const [key, parked] of [...parkedRoots]) {
+        if (active.root && samePath(parked.root ?? "", active.root)) continue;
+        if (vanishedApprovedClean(parked, key)) {
+          parkedRoots.delete(key);
+          continue;
+        }
+        applyCycle(parked);
+        if (parked.root && fs.statSync(parked.root, { throwIfNoEntry: false })?.isDirectory() !== true) {
+          parkedRoots.set(key, captureCycle());
+          continue;
+        }
+        const scannedParked = collect(ctx.cwd, sessionId);
+        if (mutations.length === 0 || !evaluate(ctx, sessionId).ok) {
+          parkedRoots.set(key, captureCycle());
+          continue;
+        }
+        const approvedRoot = root;
+        const approvedRevision = revisionFor(sessionId);
+        const approvedAuthors = distinctAuthors(mutations).filter((author) => author !== "unknown");
+        const approvedChanges = mutations.length;
+        const approvedVerifier = verifierModel;
+        const approvedReviewed = reviewedStamps;
+        const approvedReviewer: "verifier" | "main" = receiptReviewer ?? "verifier";
+        const approvedIndependent = approvedReviewer === "verifier" ? true : fallbackIndependent;
+        const approvedPaths =
+          approvedRoot && approvedReviewed
+            ? mergedApprovalPaths(accumulatedApproval, mutations.map((mutation) => mutation.path), approvedReviewed, approvedRoot)
+            : null;
+        baseline();
+        rememberedApproval =
+          approvedRoot && approvedReviewed
+            ? {
+                revision: approvedRevision,
+                root: approvedRoot,
+                changes: approvedChanges,
+                authors: approvedAuthors,
+                verifier: approvedVerifier,
+                scan: approvedReviewed,
+                reviewer: approvedReviewer,
+                independent: approvedIndependent,
+              }
+            : null;
+        accumulatedApproval = approvedPaths && approvedRoot ? { root: approvedRoot, entries: approvedPaths } : null;
+        treeSnapshot = scannedParked;
+        parkedRoots.set(key, captureCycle());
+      }
+    } finally {
+      restoreActive();
+      applyCycle(active);
+      if (ownerSession) writeState(ctx.cwd, sessionId);
+    }
+  };
+
+  const parkedBlockReason = (pending: ParkedPending[]): string =>
+    [
+      `Verdict: the combined work is not verified: parked project root(s) still hold unapproved changes (${pending.map((entry) => entry.root).join(", ")}).`,
+      ...pending.map((entry) =>
+        entry.missing
+          ? `- ${entry.root}: missing (folder no longer exists on disk)`
+          : `- ${entry.root}: ${entry.paths.join(", ") || "pending changes"}`,
+      ),
+      `Switch back to each cited root that still exists (a \`Project root: <absolute dir>\` first line or an absolute-destination edit inside it), settle that revision there, and only then finish. Never claim the parked work verified.`,
+    ].join("\n");
 
   pi.on("session_stop", async (_event, ctx) => {
     try {
@@ -1506,7 +2693,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
 
       const sessionId = ctx.sessionManager.getSessionId();
       if (sessionId !== ownerSession) return;
-      const scanned = collect(ctx.cwd, sessionId) ?? (root ? scanTree(root) : null);
+      const scanned = collect(ctx.cwd, sessionId) ?? (root ? scanOwned(root) : null);
       refreshBlockBudget(sessionId);
       // The snapshot deliberately survives the stop: writes landing afterwards (background
       // subagent, manual edit between turns) must enter the next revision, not be basalized
@@ -1531,7 +2718,35 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         };
       }
 
+      // A vanished active root cannot be returned to: settle unverified citing it
+      // and every parked pending root, instead of asking for a review of a folder
+      // that no longer exists or hiding a revisable parked root behind it.
+      if (root && mutations.length && fs.statSync(root, { throwIfNoEntry: false })?.isDirectory() !== true) {
+        const pending = parkedPendingRoots(ctx, sessionId);
+        outcome =
+          `unverified:missing-root:${root}` +
+          (pending.length ? `;parked-pending:${pending.map((entry) => entry.root).join(",")}` : "");
+        return;
+      }
+
       if (mutations.length === 0) {
+        const pending = parkedPendingRoots(ctx, sessionId);
+        if (pending.length) {
+          // Terminal/missing parked roots settle directly only when every pending
+          // root is beyond asking; a revisable one still blocks, citing all of them.
+          if (pending.every((entry) => entry.terminal || entry.missing)) {
+            const first = pending[0];
+            outcome = first.missing ? `unverified:missing-root:${first.root}` : `unverified:parked-pending:${first.root}`;
+            return;
+          }
+          if (blocks >= MAX_BLOCKS) {
+            outcome = "unverified:parked-pending";
+            return;
+          }
+          blocks += 1;
+          outcome = "blocked:parked-pending";
+          return { decision: "block" as const, reason: parkedBlockReason(pending) };
+        }
         // `once` stays armed until it has verified something. Disarming on an idle turn meant
         // arming and then talking silently turned the gate off before the first edit.
         outcome = "clean";
@@ -1542,6 +2757,22 @@ export default function verdictExtension(pi: ExtensionAPI): void {
 
       const gate = evaluate(ctx, sessionId);
       if (gate.ok) {
+        const pending = parkedPendingRoots(ctx, sessionId);
+        if (pending.length) {
+          if (pending.every((entry) => entry.terminal || entry.missing)) {
+            const first = pending[0];
+            outcome = first.missing ? `unverified:missing-root:${first.root}` : `unverified:parked-pending:${first.root}`;
+            return;
+          }
+          if (blocks >= MAX_BLOCKS) {
+            outcome = "unverified:parked-pending";
+            return;
+          }
+          blocks += 1;
+          outcome = "blocked:parked-pending";
+          return { decision: "block" as const, reason: parkedBlockReason(pending) };
+        }
+        promoteApprovedParked(ctx, sessionId);
         outcome = "verified";
         const approvedRoot = root;
         const approvedRevision = revisionFor(sessionId);
@@ -1562,7 +2793,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
             : null;
         // The budget belongs to one unverified revision, not to the session's lifetime.
         // Without this the gate silently stopped enforcing after two blocks ever.
-        if (armed === "once") applyMode("off");
+        if (armed === "once") applyMode("off", false);
         else baseline();
         // Set after the reset above, which clears it: the approval outlives the once-disarm
         // and the on-rebase until a project file changes, a reset, a re-arm or a new session.
@@ -1584,6 +2815,33 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         accumulatedApproval = approvedPaths && approvedRoot ? { root: approvedRoot, entries: approvedPaths } : null;
         // The new base is this stop's one scan, already compared against the photograph.
         treeSnapshot = scanned;
+        return;
+      }
+      // Unattributed changes can be reviewed but never verified. The turn makes room
+      // for exactly one normal review of the revision; once that attempt happened (or
+      // the verifier is unavailable), it settles unverified without insisting again.
+      // The revision and its candidates persist across turns: the model resumes next
+      // turn without being asked, and only reset/re-arm re-baselines them away.
+      if (gate.code === "unknown-author") {
+        // The one normal review is per baseline, not per revision hash: the verifier's
+        // own shell work moves the revision after spawning, and that still counts.
+        // Registering the request itself (not only a spawn) means a second stop on the
+        // same revision settles unverified instead of asking again within budget.
+        if (!reviewAttempted() && blocks < MAX_BLOCKS) {
+          reviewRequestedRevision = revisionFor(sessionId);
+          blocks += 1;
+          outcome = "blocked:unknown-author";
+          return {
+            decision: "block" as const,
+            reason: [
+              `The current revision is not verified (${gate.detail}).`,
+              `This revision has unattributed changes, so it can never settle as verified — but it still gets one normal review: spawn the ${VERIFIER_AGENT} subagent once to inspect and test it, with real checks named in the receipt. After that review (or if the verifier is unavailable), the turn settles as unverified; do not keep requesting reviews for the same authorship gap, and never claim a review that ran no checks.`,
+              binding(ctx.cwd, sessionId),
+              `Leave that directory alone yourself, then summarize and finish the turn.`,
+            ].join("\n"),
+          };
+        }
+        outcome = "unverified:unknown-author";
         return;
       }
       if (blocks >= MAX_BLOCKS) {
@@ -1631,12 +2889,12 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       ownerSession = ctx.sessionManager.getSessionId();
       captureLive(ctx);
       baseline();
+      parkedRoots.clear();
       armed = "off";
       outcome = "none";
-      suggested = [];
       root = null;
       pinned = false;
-      ambiguous = false;
+      pinnedBy = null;
       launchDir = ctx.cwd;
       const branch = ctx.sessionManager.getBranch();
       for (let index = branch.length - 1; index >= 0; index -= 1) {
@@ -1646,6 +2904,8 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         const mode = text(data?.mode);
         root = text(data?.root) ?? defaultRoot(ctx.cwd);
         pinned = data?.pinned === true;
+        const restoredBy = text(data?.pinnedBy);
+        pinnedBy = restoredBy === "operator" || restoredBy === "delegation" ? restoredBy : pinned ? "operator" : null;
         if (mode === "on" || mode === "once" || mode === "off") armed = mode;
         break;
       }
@@ -1663,49 +2923,27 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       const sessionId = ctx.sessionManager.getSessionId();
       if (ownerSession && ownerSession !== sessionId) return;
       captureLive(ctx);
-      const candidates = projectRoots(event.prompt ?? "").filter((dir) => path.relative(ctx.cwd, dir) || defaultRoot(ctx.cwd));
-      if (candidates.length) suggested = candidates;
-      if (armed === "off") {
-        // A prompt naming another root abandons the approved project; the same root
-        // alone, or no folder at all, leaves the remembered approval intact.
-        if (
-          rememberedApproval &&
-          candidates.length &&
-          !(candidates.length === 1 && samePath(candidates[0], rememberedApproval.root))
-        ) {
-          rememberedApproval = null;
-          accumulatedApproval = null;
-        }
-        return;
-      }
-      if (!pinned && candidates.length) {
-        ambiguous = candidates.length !== 1;
-        const next = candidates[0];
-        if (!ambiguous && next && (!root || !samePath(next, root))) {
-          if (mutations.length) {
-            ambiguous = true;
-          } else {
-            // Collect against the old root first: an unattributed change since the
-            // snapshot keeps the switch ambiguous instead of silently basalizing it.
-            collect(ctx.cwd, sessionId);
-            if (mutations.length) {
-              ambiguous = true;
-            } else {
-              root = next;
-              rememberedApproval = null;
-              accumulatedApproval = null;
-              primeBase();
-              pi.appendEntry(ENTRY_TYPE, { mode: armed, root, pinned });
-              writeState(ctx.cwd, sessionId);
-            }
-          }
-        }
-      }
+      if (armed === "off") return;
+      const hasRoot = Boolean(root && fs.statSync(root, { throwIfNoEntry: false })?.isDirectory());
+      // Prompt paths are candidates to offer the coordinator, never an automatic
+      // selection: a casual mention must not silently move the root.
+      const candidates = hasRoot
+        ? []
+        : projectRoots(event.prompt ?? "").filter((dir) => path.relative(ctx.cwd, dir) || defaultRoot(ctx.cwd));
       const protocol = [
         `VERDICT GATE ACTIVE (${armed}).`,
         `A turn that changed files may not finish until the change is independently verified:`,
         `1. Spawn the ${VERIFIER_AGENT} subagent with the goal of the change.`,
-        !root || ambiguous ? "Ask for one absolute project directory before working." : binding(ctx.cwd, sessionId),
+        hasRoot
+          ? binding(ctx.cwd, sessionId)
+          : `No project root is fixed yet. Never ask the user for a folder: discover the project with read-only tools (read, grep, glob, find), reading the vault freely, then fix the root as described below.`,
+        ...(candidates.length
+          ? [
+              `Existing directories named in this prompt (candidates only, never auto-selected): ${candidates.join(", ")}. If one of them is the project, bind it with that \`Project root:\` line (choose exactly one; never guess between several).`,
+            ]
+          : []),
+        `When delegating with task, put \`Project root: <absolute existing dir>\` as the very first line of each executor's task (one root per round). A delegation or absolute destination naming another root parks the current root's full cycle and activates the other (restoring its parked cycle when it returns), unless the operator pinned the root with /verdict on|once <folder> or a subagent/job is still running; a batch call names one root only. The Verdict recognizes that line in this session's own tool calls and pins the root with a fresh baseline before the executor runs — no folder from the user, and no other path in the text, is trusted as a destination. A first edit/write to an absolute destination inside a repository also fixes the root.`,
+        `Changes with no observed author still get one normal ${VERIFIER_AGENT} review like any other change; authorship stays unconfirmed, so after that single attempt the turn settles unverified — never request repeated reviews for the same gap, and never claim a review that ran no checks.`,
         `If the ${VERIFIER_AGENT} fails with a usage limit or unavailable provider, verify this revision yourself and write only the receipt with write; otherwise never write, edit, or delete anything under ${RECEIPT_DIR}/ in this session.`,
         `3. Then summarize and finish.`,
       ].join("\n");
@@ -1718,7 +2956,6 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       return { systemPrompt: [...promptBlocks, protocol] };
     } catch (error) {
       pi.logger.warn("[verdict] protocol injection failed", error);
-      ambiguous = true;
       return;
     }
   });

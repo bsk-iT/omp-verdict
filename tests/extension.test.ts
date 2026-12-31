@@ -1,8 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import verdictExtension, { sessionDir, UNKNOWN_AUTHOR_LABELS, type VerdictQueryResponse } from "../extensions/verdict";
+import verdictExtension, {
+  sessionDir,
+  type VerdictHealthResponse,
+  type VerdictQueryResponse,
+} from "../extensions/verdict";
 
 /**
  * Drives the extension body with a stub `pi`, because the pure-function tests cannot see the
@@ -77,6 +82,8 @@ function harness(
   let runningJobs: unknown[] = [];
   let snapshotThrows = false;
   let resolveHook: ((spec: string) => void) | null = null;
+  let resolveOverride: ((spec: string) => unknown) | null = null;
+  let familyOverride: ((model: unknown) => string) | null = null;
   let confirmCalls = 0;
   let confirmAnswer = true;
   let selectCalls = 0;
@@ -84,7 +91,7 @@ function harness(
   let selectAnswer: string | undefined;
   let lastSelectOptions: string[] = [];
   const pi = {
-    events: { on: (channel: string, handler: (data: unknown) => void) => {
+    events: { emit: busEmit, on: (channel: string, handler: (data: unknown) => void) => {
       let handlers = bus.get(channel);
       if (!handlers) { handlers = new Set(); bus.set(channel, handlers); }
       handlers.add(handler);
@@ -107,9 +114,10 @@ function harness(
       current: () => "test/openai",
       resolve: (spec: string) => {
         resolveHook?.(spec);
+        if (resolveOverride) return resolveOverride(spec);
         return spec === "@verifier" ? "anthropic" : spec;
       },
-      family: (model: unknown) => String(model),
+      family: (model: unknown) => (familyOverride ? familyOverride(model) : String(model)),
     },
     hasUI: opts?.hasUI ?? true,
     ui: {
@@ -123,7 +131,7 @@ function harness(
           typeof option === "string" ? option : String((option as { label?: unknown } | null)?.label ?? "")
         );
         if (selectAnswerSet) return selectAnswer;
-        return confirmAnswer ? UNKNOWN_AUTHOR_LABELS.human : UNKNOWN_AUTHOR_LABELS.cancel;
+        return undefined;
       },
       notify: (message: string) => notices.push(message),
       setStatus: (key: string, value: string) => statuses.set(key, value),
@@ -179,6 +187,7 @@ function harness(
         busEmit("task:subagent:event", { id, event: {
           type: "tool_execution_end", toolName: "write", toolCallId: "receipt", isError: false,
         } });
+        busEmit("task:subagent:lifecycle", { id, status: "completed" });
       }
       return result;
     },
@@ -197,6 +206,12 @@ function harness(
     setResolveHook: (hook: ((spec: string) => void) | null) => {
       resolveHook = hook;
     },
+    setResolveModel: (fn: ((spec: string) => unknown) | null) => {
+      resolveOverride = fn;
+    },
+    setFamilyModel: (fn: ((model: unknown) => string) | null) => {
+      familyOverride = fn;
+    },
     setConfirmAnswer: (value: boolean) => {
       confirmAnswer = value;
     },
@@ -207,16 +222,27 @@ function harness(
     },
     selectCount: () => selectCalls,
     lastSelectOptions: () => [...lastSelectOptions],
-    query: (sessionIdOverride?: string): VerdictQueryResponse[] => {
+    query: (sessionIdOverride?: string, root?: string): VerdictQueryResponse[] => {
       const responses: VerdictQueryResponse[] = [];
       busEmit("verdict:query", {
         version: 1,
         sessionId: sessionIdOverride ?? currentSessionId,
+        ...(root === undefined ? {} : { root }),
         respond: (status: VerdictQueryResponse) => responses.push(status),
       });
       return responses;
     },
     emitRawQuery: (payload: unknown) => busEmit("verdict:query", payload),
+    health: (sessionIdOverride?: string): VerdictHealthResponse[] => {
+      const responses: VerdictHealthResponse[] = [];
+      busEmit("verdict:health", {
+        version: 1,
+        sessionId: sessionIdOverride ?? currentSessionId,
+        respond: (health: VerdictHealthResponse) => responses.push(health),
+      });
+      return responses;
+    },
+    emitRawHealth: (payload: unknown) => busEmit("verdict:health", payload),
     subagentWrite: async (agent: string, file?: string, provider = "test", model = "openai") => {
       const toolCallId = `call-${++call}`;
       const input = { toolName: "task", toolCallId, input: { tasks: [{ agent, task: "work" }] } };
@@ -328,6 +354,7 @@ function harness(
       busEmit("task:subagent:event", { id, event: {
         type: "tool_execution_end", toolName: "write", toolCallId: "receipt", isError: false,
       } });
+      busEmit("task:subagent:lifecycle", { id, status: "completed" });
     },
     emitReceiptWriteUnidentified: async (receiptPath: string, content: string, nullModel = false) => {
       const toolCallId = `call-${++call}`;
@@ -453,8 +480,13 @@ describe("verdict extension lifecycle", () => {
     await h.emit("tool_call", { toolName: "bash", input: { command: "sed -i s/a/b/ src/a.ts" } });
     fs.writeFileSync(path.join(cwd, "src", "a.ts"), "changed by a shell command\n");
 
-    const reason = stopResult(await h.emit("session_stop"));
-    expect(reason).toContain("not verified");
+    // Caught by the scan. The first stop asks for the one normal review; after it,
+    // the turn settles unverified — shell work has no author to approve.
+    const firstStop = stopResult(await h.emit("session_stop"));
+    expect(firstStop).toContain("one normal review");
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(h.query()[0]?.result).toBe("unverified");
     expect(currentState(cwd).paths).toEqual(["src/a.ts"]);
   });
 
@@ -680,22 +712,25 @@ describe("verdict extension lifecycle", () => {
     expect(currentState(cwd, "session-b").paths).toEqual(["src/b.ts"]);
     expect(currentRevision(cwd, "session-a")).not.toBe(currentRevision(cwd, "session-b"));
 
-    // A receipt written for B must not settle A.
+    // A receipt written for B must not settle A: B's file is unattributed work in A's
+    // tree, so A settles unverified and never borrows B's approval.
     await b.emit("tool_call", verifierSpawn);
     writeReceipt(cwd, currentRevision(cwd, "session-b"), "session-b");
-    expect(stopResult(await a.emit("session_stop"))).toContain("not verified");
-
-    // Each side settles with its own receipt.
+    expect(stopResult(await a.emit("session_stop"))).toContain("one normal review");
     await a.emit("tool_call", verifierSpawn);
-    writeReceipt(cwd, currentRevision(cwd, "session-a"), "session-a");
     expect(stopResult(await a.emit("session_stop"))).toBeUndefined();
+    expect(a.query()[0]?.result).toBe("unverified");
+
+    // B settles with its own receipt: A's file predates B's baseline there.
     expect(stopResult(await b.emit("session_stop"))).toBeUndefined();
+    expect(currentState(cwd, "session-b").paths).toEqual(["src/b.ts"]);
   });
 
-  test("three sessions in one vault cwd each scan only their prompted external project", async () => {
+  test("three sessions in one vault cwd each scan only their delegated external project", async () => {
     // Regression: the cwd is a vault, so scanning it would capture notes and neighbouring
-    // projects. The root selected from the prompt is the only tree a session may report,
-    // and changes made through bash/task must reach current.json before the verifier runs.
+    // projects. The root declared by the `Project root:` task line is the only tree a
+    // session may report, and changes made through bash/task must reach current.json
+    // before the verifier runs.
     const { vault, projects } = makeVaultWithProjects();
 
     for (const [index, project] of projects.entries()) {
@@ -704,8 +739,10 @@ describe("verdict extension lifecycle", () => {
       verdictExtension(h.pi as never);
 
       await h.command("once");
-      const promptProject = project.includes(" ") ? `"${project}"` : project;
-      await h.emit("before_agent_start", { prompt: `work on ${promptProject} please` });
+      await h.emit("tool_call", {
+        toolName: "task",
+        input: { tasks: [{ agent: "worker", task: `Project root: ${project}\nedit the seed` }] },
+      });
 
       await h.emit("tool_call", { toolName: "bash", input: { command: "true" } });
       fs.writeFileSync(path.join(project, "src", "bash.ts"), "changed by bash\n", "utf8");
@@ -730,9 +767,15 @@ describe("verdict extension lifecycle", () => {
         "src/declared.ts",
         "src/task.ts",
       ]);
+      // The bash and task changes landed off-tool: candidates are leads, authors stay unknown.
+      expect(beforeVerifier.candidates).toEqual(["test/openai"]);
+      expect((beforeVerifier.authors as { model: unknown }[]).filter((a) => a.model === null)).toHaveLength(2);
 
-      // The harness verifier already observed a passing receipt, so this stop settles.
+      // The harness verifier already observed a passing receipt, so this stop settles —
+      // as unverified, because two changes have no confirmed author. No question is asked.
+      expect(h.selectCount()).toBe(0);
       expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+      expect(h.query()[0]?.result).toBe("unverified");
       const afterStop = currentState(vault, sessionId);
       expect(afterStop.root).toBe(path.resolve(project));
       expect([...(afterStop.paths as string[])].sort()).toEqual([
@@ -740,9 +783,6 @@ describe("verdict extension lifecycle", () => {
         "src/declared.ts",
         "src/task.ts",
       ]);
-
-      writeReceipt(vault, currentRevision(vault, sessionId), sessionId);
-      expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
     }
   });
 
@@ -775,10 +815,8 @@ describe("verdict extension lifecycle", () => {
     verdictExtension(a.pi as never);
     verdictExtension(b.pi as never);
 
-    await a.command("once");
-    await a.emit("before_agent_start", { prompt: `work on ${projects[0]}` });
-    await b.command("once");
-    await b.emit("before_agent_start", { prompt: `work on ${projects[1]}` });
+    await a.command(`once "${projects[0]}"`);
+    await b.command(`once "${projects[1]}"`);
     await a.emit("tool_call", editCall(path.join(projects[0], "src", "a.ts")));
     await b.emit("tool_call", editCall(path.join(projects[1], "src", "a.ts")));
     expect(currentState(vault, "session-a").paths).toEqual(["src/a.ts"]);
@@ -808,8 +846,7 @@ describe("verdict extension lifecycle", () => {
       return { h, project, id: `tab-${i}` };
     });
     for (const { h, project } of tabs) {
-      await h.emit("before_agent_start", { prompt: `Projeto: "${project}"` });
-      await h.command("on");
+      await h.command(`on "${project}"`);
       await h.emit("tool_call", { toolName: "task", input: { tasks: [{ task: "work" }] } });
     }
     for (const { project, id } of tabs) fs.writeFileSync(path.join(project, "src", `${id}.ts`), id);
@@ -857,7 +894,11 @@ describe("verdict extension lifecycle", () => {
     await resumed.emit("tool_call", { toolName: "bash" });
     fs.writeFileSync(path.join(projects[2], "src", "mine.ts"), "mine");
     fs.writeFileSync(path.join(projects[0], "src", "other.ts"), "other");
-    expect(stopResult(await resumed.emit("session_stop"))).toBeDefined();
+    // The shell change is caught in the restored pinned root (the neighbour stays out):
+    // one normal review is requested, then it settles unverified, never approved.
+    expect(stopResult(await resumed.emit("session_stop"))).toContain("one normal review");
+    await resumed.emit("tool_call", verifierSpawn);
+    expect(stopResult(await resumed.emit("session_stop"))).toBeUndefined();
     expect(currentState(vault).paths).toEqual(["src/mine.ts"]);
     await resumed.command("reset");
     expect(currentState(vault).paths).toEqual([]);
@@ -878,7 +919,8 @@ describe("verdict extension lifecycle", () => {
     await h.emit("tool_call", verifierSpawn);
     writeReceipt(vault, currentRevision(vault));
     fs.unlinkSync(file);
-    expect(stopResult(await h.emit("session_stop"))).toBeDefined();
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(h.query()[0]?.result).toBe("unverified");
   });
 
   test("session_start under a new id without a recorded mode does not inherit the armed mode", async () => {
@@ -896,25 +938,32 @@ describe("verdict extension lifecycle", () => {
     expect(fs.existsSync(path.join(sessionDir(cwd, "session-b"), "current.json"))).toBe(false);
   });
 
-  test("blocks bash and task while no root is selected, including after an ambiguous prompt", async () => {
+  test("without a root, innocent queries and vault notes pass while capable calls get guidance, never a question", async () => {
     const { vault, projects } = makeVaultWithProjects();
     const h = harness(vault, SESSION);
     verdictExtension(h.pi as never);
 
     await h.command("once");
 
+    // Read-only discovery and vault notes never need a root and never block.
+    for (const toolName of ["read", "grep", "glob", "find", "web_search", "ask", "todo", "wait"]) {
+      expect(toolBlocked(await h.emit("tool_call", { toolName, input: { path: "notes" } }))).toBe(false);
+    }
     expect(
-      toolBlocked(await h.emit("tool_call", { toolName: "bash", input: { command: "ls" } })),
-    ).toBe(true);
+      toolBlocked(await h.emit("tool_call", { toolName: "write", input: { path: "notes/fresh.md", content: "note\n" } })),
+    ).toBe(false);
 
-    // Two existing folders in one prompt select neither: the folder must be picked first.
+    const bash = (await h.emit("tool_call", { toolName: "bash", input: { command: "ls" } })) as { reason?: string };
+    expect(toolBlocked(bash)).toBe(true);
+    expect(bash.reason ?? "").toContain("Project root:");
+    expect(bash.reason ?? "").not.toContain("ask for one absolute");
+
+    // Folders named in prompt text fix nothing: only the literal line (or the arm folder,
+    // a restored session, or an absolute destination) is trusted.
     await h.emit("before_agent_start", {
       prompt: `compare ${projects[0]} with ${projects[1]}`,
     });
-
-    expect(
-      toolBlocked(await h.emit("tool_call", { toolName: "bash", input: { command: "ls" } })),
-    ).toBe(true);
+    expect(toolBlocked(await h.emit("tool_call", { toolName: "bash", input: { command: "ls" } }))).toBe(true);
     expect(
       toolBlocked(
         await h.emit("tool_call", {
@@ -924,6 +973,227 @@ describe("verdict extension lifecycle", () => {
       ),
     ).toBe(true);
     expect(toolBlocked(await h.emit("tool_call", verifierSpawn))).toBe(true);
+
+    // Two roots in one call: separate, do not pick.
+    expect(
+      toolBlocked(
+        await h.emit("tool_call", {
+          toolName: "task",
+          input: {
+            tasks: [
+              { agent: "worker", task: `Project root: ${projects[0]}\nedit` },
+              { agent: "worker", task: `Project root: ${projects[1]}\nedit` },
+            ],
+          },
+        }),
+      ),
+    ).toBe(true);
+
+    // The line pins the root with a baseline taken before execution: pre-existing
+    // files are basalized, later changes enter the revision.
+    fs.writeFileSync(path.join(projects[0], "src", "pre.ts"), "before\n", "utf8");
+    expect(
+      toolBlocked(
+        await h.emit("tool_call", {
+          toolName: "task",
+          input: { tasks: [{ agent: "worker", task: `Project root: ${projects[0]}\nedit` }] },
+        }),
+      ),
+    ).toBe(false);
+    expect(toolBlocked(await h.emit("tool_call", { toolName: "bash", input: { command: "true" } }))).toBe(false);
+    fs.writeFileSync(path.join(projects[0], "src", "post.ts"), "after\n", "utf8");
+    await h.emit("tool_call", verifierSpawn);
+    const state = currentState(vault);
+    expect(state.root).toBe(path.resolve(projects[0]));
+    expect(state.paths).toEqual(["src/post.ts"]);
+  });
+
+  test("an absolute edit fixes the root from its destination, with the pre-edit tree as baseline", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    fs.mkdirSync(path.join(projects[1], ".git"), { recursive: true });
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+
+    await h.command("once");
+    fs.writeFileSync(path.join(projects[1], "src", "pre.ts"), "before\n", "utf8");
+    await h.emit("tool_call", editCall(path.join(projects[1], "src", "via.ts")));
+
+    const state = currentState(vault);
+    expect(state.root).toBe(path.resolve(projects[1]));
+    expect(state.paths).toEqual(["src/via.ts"]);
+
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(h.query()[0]?.result).toBe("verified");
+    expect(h.query()[0]?.pinned).toBe(true);
+  });
+
+  test("a task line naming another root while a revision is pending is refused without losing changes", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+
+    await h.command(`once "${projects[0]}"`);
+    await h.emit("tool_call", editCall(path.join(projects[0], "src", "a.ts")));
+
+    const refused = (await h.emit("tool_call", {
+      toolName: "task",
+      input: { tasks: [{ agent: "worker", task: `Project root: ${projects[1]}\nedit` }] },
+    })) as { reason?: string };
+    expect(toolBlocked(refused)).toBe(true);
+    expect(refused.reason ?? "").toContain("pinned to");
+
+    const q = h.query()[0];
+    expect(q?.root).toBe(path.resolve(projects[0]));
+    expect(q?.changes).toBe(1);
+  });
+
+  test("batch declarations: a silent or invalid executor never runs unbound while fixing the root", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    const silent = (await h.emit("tool_call", {
+      toolName: "task",
+      input: {
+        tasks: [
+          { agent: "worker", task: `Project root: ${projects[0]}\nedit a` },
+          { agent: "worker", task: "edit b" },
+        ],
+      },
+    })) as { reason?: string };
+    expect(toolBlocked(silent)).toBe(true);
+    expect(silent.reason ?? "").toContain("Every executor must declare");
+    expect(h.query()[0]?.result).toBe("needs-project");
+
+    const invalid = (await h.emit("tool_call", {
+      toolName: "task",
+      input: {
+        tasks: [
+          { agent: "worker", task: `Project root: ${projects[0]}\nedit a` },
+          { agent: "worker", task: `Project root: ${path.join(projects[0], "missing")}\nedit b` },
+        ],
+      },
+    })) as { reason?: string };
+    expect(toolBlocked(invalid)).toBe(true);
+    expect(invalid.reason ?? "").toContain("does not name an existing absolute directory");
+    expect(h.query()[0]?.result).toBe("needs-project");
+
+    // Both declaring the same root binds the batch and pins it.
+    expect(
+      toolBlocked(
+        await h.emit("tool_call", {
+          toolName: "task",
+          input: {
+            tasks: [
+              { agent: "worker", task: `Project root: ${projects[0]}\nedit a` },
+              { agent: "worker", task: `Project root: ${projects[0]}\nedit b` },
+            ],
+          },
+        }),
+      ),
+    ).toBe(false);
+    const fixed = h.query()[0];
+    expect(fixed?.root).toBe(path.resolve(projects[0]));
+    expect(fixed?.pinned).toBe(true);
+
+    // Pinned by delegation (the task line above), a divergent declaration parks the
+    // clean first root and activates the second instead of being refused.
+    const divergente = (await h.emit("tool_call", {
+      toolName: "task",
+      input: { tasks: [{ agent: "worker", task: `Project root: ${projects[1]}\nedit` }] },
+    })) as { reason?: string };
+    expect(toolBlocked(divergente)).toBe(false);
+    expect(h.query()[0]?.root).toBe(path.resolve(projects[1]));
+    expect(h.health()[0]?.roots).toContainEqual({ root: path.resolve(projects[0]), state: "parked" });
+  });
+
+  test("an unpinned root never switches while background work is running", async () => {
+    const cwd = makeWorkspace();
+    const other = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    expect(h.query()[0]?.pinned).toBe(false);
+
+    h.setRunningJobs([{ id: "job-1" }]);
+    const refused = (await h.emit("tool_call", {
+      toolName: "task",
+      input: { tasks: [{ agent: "worker", task: `Project root: ${other}\nedit` }] },
+    })) as { reason?: string };
+    expect(toolBlocked(refused)).toBe(true);
+    expect(refused.reason ?? "").toContain("background work is still running");
+    expect(h.query()[0]?.root).toBe(path.resolve(cwd));
+
+    h.setRunningJobs([]);
+    expect(
+      toolBlocked(
+        await h.emit("tool_call", {
+          toolName: "task",
+          input: { tasks: [{ agent: "worker", task: `Project root: ${other}\nedit` }] },
+        }),
+      ),
+    ).toBe(false);
+    const switched = h.query()[0];
+    expect(switched?.root).toBe(path.resolve(other));
+    expect(switched?.pinned).toBe(true);
+  });
+
+  test("an absolute patch spanning two projects is refused while the first is pinned", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    fs.mkdirSync(path.join(projects[0], ".git"), { recursive: true });
+    fs.mkdirSync(path.join(projects[1], ".git"), { recursive: true });
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command(`once "${projects[0]}"`);
+
+    const patch = [
+      `*** Update File: ${path.join(projects[0], "src", "a.ts")}`,
+      "-old",
+      "+new",
+      `*** Update File: ${path.join(projects[1], "src", "b.ts")}`,
+      "-old",
+      "+new",
+    ].join("\n");
+    const spanned = (await h.emit("tool_call", {
+      toolName: "apply_patch",
+      input: { input: patch },
+    })) as { reason?: string };
+    expect(toolBlocked(spanned)).toBe(true);
+    expect(spanned.reason ?? "").toContain("several project roots");
+
+    const divergent = (await h.emit("tool_call", editCall(path.join(projects[1], "src", "b.ts")))) as {
+      reason?: string;
+    };
+    expect(toolBlocked(divergent)).toBe(true);
+    expect(divergent.reason ?? "").toContain("pinned to");
+    expect(h.query()[0]?.root).toBe(path.resolve(projects[0]));
+  });
+
+  test("an unverified revision persists across turns and work resumes without a question", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.writeFileSync(path.join(cwd, "src", "shell.ts"), "shell\n", "utf8");
+
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(h.query()[0]?.result).toBe("unverified");
+    expect(h.selectCount()).toBe(0);
+
+    // Next turn: attributed work continues, verification runs again, still unverified
+    // (the unattributed record persists) — and nobody is asked anything.
+    await h.emit("tool_call", editCall("src/b.ts"));
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(h.query()[0]?.result).toBe("unverified");
+    expect(h.selectCount()).toBe(0);
+
+    await h.command("reset");
+    expect(h.query()[0]?.result).toBe("clean");
   });
 
   test("binds the verifier through the last step when the spawn uses steps", async () => {
@@ -1078,19 +1348,26 @@ describe("verdict extension lifecycle", () => {
     expect(currentState(cwd).paths).toEqual(["README.md"]);
   });
 
-  test("prompt root casing does not make the same directory ambiguous on Windows", async () => {
+  test("a differently cased Project root line does not make the same directory ambiguous on Windows", async () => {
     if (process.platform !== "win32") return;
     const { vault, projects } = makeVaultWithProjects();
     const h = harness(vault, SESSION);
     verdictExtension(h.pi as never);
 
     await h.command("on");
-    await h.emit("before_agent_start", { prompt: `work on ${projects[0]}` });
+    await h.emit("tool_call", {
+      toolName: "task",
+      input: { tasks: [{ agent: "worker", task: `Project root: ${projects[0]}\nedit` }] },
+    });
     await h.emit("tool_call", editCall(path.join(projects[0], "src", "a.ts")));
 
     const differentlyCased = projects[0].replace(/[a-z]/g, (ch) => ch.toUpperCase());
-    await h.emit("before_agent_start", { prompt: `work on ${differentlyCased}` });
+    const again = await h.emit("tool_call", {
+      toolName: "task",
+      input: { tasks: [{ agent: "worker", task: `Project root: ${differentlyCased}\nedit more` }] },
+    });
 
+    expect(toolBlocked(again)).toBe(false);
     expect(toolBlocked(await h.emit("tool_call", { toolName: "bash", input: { command: "ls" } }))).toBe(false);
   });
 });
@@ -1135,6 +1412,9 @@ describe("verdict:query protocol", () => {
     fs.writeFileSync(target, "changed\n", "utf8");
     const fixed = new Date(1700000000000);
     fs.utimesSync(target, fixed, fixed);
+    // Re-prime so the stamped file is basalized and the edit below is the only,
+    // attributed change (an off-tool stamp would stay unattributed forever now).
+    await h.command("reset");
     await h.emit("tool_call", editCall("src/a.ts"));
     await h.emit("tool_call", verifierSpawn);
     return { target, fixed };
@@ -1172,10 +1452,12 @@ describe("verdict:query protocol", () => {
       independent: false,
       mainReview: false,
       paths: [],
+      pinned: false,
+      pinnedBy: null,
     });
   });
 
-  test("needs-project without a root and when the prompt is ambiguous", async () => {
+  test("needs-project without a root; prompt folders never fix it, the task line does", async () => {
     const vaultCase = makeVaultWithProjects();
     const hv = harness(vaultCase.vault);
     verdictExtension(hv.pi as never);
@@ -1184,18 +1466,28 @@ describe("verdict:query protocol", () => {
     const noRoot = only(hv.query());
     expect(noRoot.result).toBe("needs-project");
     expect(noRoot.root).toBeNull();
+    expect(noRoot.pinned).toBe(false);
 
-    const ambiguousCase = makeVaultWithProjects();
-    const ha = harness(ambiguousCase.vault);
-    verdictExtension(ha.pi as never);
-    await ha.emit("session_start");
-    await ha.emit("before_agent_start", {
-      prompt: `"${ambiguousCase.projects[0]}" "${ambiguousCase.projects[1]}"`,
+    // Two existing folders in one prompt select neither — prompt text is never a destination,
+    // but the restored projectRoots scan offers them to the coordinator as candidates only.
+    const injected = (await hv.emit("before_agent_start", {
+      prompt: `"${vaultCase.projects[0]}" "${vaultCase.projects[1]}"`,
+    })) as { systemPrompt?: string[] };
+    const protocol = (injected.systemPrompt ?? []).join("\n");
+    expect(protocol).toContain("candidates only, never auto-selected");
+    expect(protocol).toContain(path.resolve(vaultCase.projects[0]));
+    const stillNone = only(hv.query());
+    expect(stillNone.result).toBe("needs-project");
+    expect(stillNone.root).toBeNull();
+
+    await hv.emit("tool_call", {
+      toolName: "task",
+      input: { tasks: [{ agent: "worker", task: `Project root: ${vaultCase.projects[0]}\nedit` }] },
     });
-    await ha.command("on");
-    const ambiguous = only(ha.query());
-    expect(ambiguous.result).toBe("needs-project");
-    expect(ambiguous.root).toBeNull();
+    const fixed = only(hv.query());
+    expect(fixed.result).toBe("clean");
+    expect(fixed.root).toBe(path.resolve(vaultCase.projects[0]));
+    expect(fixed.pinned).toBe(true);
   });
 
   test("clean when armed with no changes", async () => {
@@ -1436,7 +1728,7 @@ describe("verdict:query protocol", () => {
     expect(remembered.paths).toEqual(["src/a.ts", "src/b.ts"]);
   });
 
-  test("paths is empty while A is changed without a new approval, and returns when that change is approved", async () => {
+  test("paths is empty while A is changed without a new approval, and stays empty when the shell change is re-verified", async () => {
     const cwd = makeWorkspace();
     const h = harness(cwd);
     verdictExtension(h.pi as never);
@@ -1451,14 +1743,16 @@ describe("verdict:query protocol", () => {
     expect(changed.result).toBe("pending");
     expect(changed.paths).toEqual([]);
 
+    // Re-verification reviews the shell change but can never approve it: no author,
+    // so the remembered paths stay unpublished.
     await h.emit("tool_call", verifierSpawn);
     expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
-    const reapproved = only(h.query());
-    expect(reapproved.result).toBe("verified");
-    expect(reapproved.paths).toEqual(["src/a.ts", "src/b.ts"]);
+    const rechecked = only(h.query());
+    expect(rechecked.result).toBe("unverified");
+    expect(rechecked.paths).toEqual([]);
   });
 
-  test("paths includes a file deleted before approval, and one deleted after a prior approval", async () => {
+  test("a file deleted by shell before approval keeps the revision unverified with no published paths", async () => {
     const cwd = makeWorkspace();
     const h = harness(cwd);
     verdictExtension(h.pi as never);
@@ -1471,9 +1765,9 @@ describe("verdict:query protocol", () => {
     expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
 
     const q = only(h.query());
-    expect(q.result).toBe("verified");
+    expect(q.result).toBe("unverified");
     expect(fs.existsSync(path.join(cwd, "src", "a.ts"))).toBe(false);
-    expect(q.paths).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(q.paths).toEqual([]);
   });
 
   test("paths does not duplicate a Windows path re-approved under different case", async () => {
@@ -1517,9 +1811,9 @@ describe("verdict:query protocol", () => {
     await h2.command("once");
     await approveTurn(h2, other, "src/a.ts");
     expect(only(h2.query()).paths).toEqual(["src/a.ts"]);
-    await h2.emit("before_agent_start", { prompt: cwd });
+    await h2.command(`on "${cwd}"`);
     const switched = only(h2.query());
-    expect(switched.result).toBe("off");
+    expect(switched.result).toBe("clean");
     expect(switched.paths).toEqual([]);
 
     await h2.command("off");
@@ -1651,7 +1945,10 @@ describe("verdict:query protocol", () => {
       verdictExtension(h.pi as never);
       await h.command("on");
       await approveTurn(h, cwd);
-      await h.emit("before_agent_start", { prompt: other });
+      await h.emit("tool_call", {
+        toolName: "task",
+        input: { tasks: [{ agent: "worker", task: `Project root: ${other}\nedit` }] },
+      });
       const q = only(h.query());
       expect(q.result).toBe("clean");
       expect(q.root).toBe(path.resolve(other));
@@ -1688,7 +1985,9 @@ describe("verdict:query protocol", () => {
       fs.writeFileSync(path.join(cwd, "src", "shell.ts"), "shell\n", "utf8");
       if (withQuery) expect(only(h.query()).result).toBe("pending");
 
-      expect(stopResult(await h.emit("session_stop"))).toBeDefined();
+      expect(stopResult(await h.emit("session_stop"))).toContain("one normal review");
+      await h.emit("tool_call", verifierSpawn);
+      expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
       expect(currentState(cwd).paths).toContain("src/shell.ts");
     }
   });
@@ -1721,7 +2020,7 @@ describe("verdict:query protocol", () => {
     expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
   });
 
-  test("prompt root after a once approval drops the remembered approval only for another root", async () => {
+  test("fixing another root drops the remembered approval; prompt text alone never does", async () => {
     {
       const cwd = makeWorkspace();
       const other = makeWorkspace();
@@ -1729,8 +2028,10 @@ describe("verdict:query protocol", () => {
       verdictExtension(h.pi as never);
       await h.command("once");
       await approveTurn(h, cwd);
-      await h.emit("before_agent_start", { prompt: other });
-      expect(only(h.query()).result).toBe("off");
+      await h.command(`on "${other}"`);
+      const q = only(h.query());
+      expect(q.result).toBe("clean");
+      expect(q.paths).toEqual([]);
     }
     {
       const cwd = makeWorkspace();
@@ -1764,10 +2065,8 @@ describe("verdict:query protocol", () => {
       await h.command(mode);
       await h.emit("tool_call", editCall("src/a.ts"));
       const target = path.join(cwd, "src", "a.ts");
-      fs.writeFileSync(target, "changed\n", "utf8");
-      // Whole-millisecond stamp: restoring it below reproduces the mtime exactly.
-      const fixed = new Date(1700000000000);
-      fs.utimesSync(target, fixed, fixed);
+      // Whole-millisecond stamp of the approved file: restoring it below reproduces the mtime exactly.
+      const fixed = new Date(Math.floor(fs.statSync(target).mtimeMs));
       await h.emit("tool_call", verifierSpawn);
       expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
 
@@ -1775,12 +2074,12 @@ describe("verdict:query protocol", () => {
       // ctimeMs tick is coarse and ctime cannot be set via utimes, so swap until the
       // stamp actually moves (real filesystem clock; no timer can fake it).
       for (let attempt = 0; attempt < 1000 && fs.statSync(target).ctimeMs === approvedCtime; attempt++) {
-        fs.writeFileSync(target, "CHANGED\n", "utf8");
+        fs.writeFileSync(target, "LINE\n", "utf8");
         fs.utimesSync(target, fixed, fixed);
       }
       expect(fs.statSync(target).ctimeMs).not.toBe(approvedCtime);
 
-      // Any stamp diff is a change: armed, it enters the revision unattributed (pending);
+      // Any stamp diff is a change: armed, it enters the revision unattributed (unverified);
       // disarmed, the remembered approval is gone (off). Never verified.
       expect(only(h.query()).result).toBe(mode === "once" ? "off" : "pending");
     }
@@ -1851,7 +2150,6 @@ describe("verdict:query protocol", () => {
       verdictExtension(h.pi as never);
       await h.command(mode);
       await h.emit("tool_call", editCall("src/a.ts"));
-      fs.writeFileSync(path.join(cwd, "src", "a.ts"), "changed\n", "utf8");
       await h.emit("tool_call", verifierSpawn);
 
       let injected = false;
@@ -1891,7 +2189,7 @@ describe("verdict:query protocol", () => {
     }
   });
 
-  test("a swap after the receipt blocks query and stop, and re-verifying approves after confirmation", async () => {
+  test("a swap after the receipt settles unverified, and re-verifying reviews it without any question", async () => {
     for (const mode of ["once", "on"] as const) {
       const cwd = makeWorkspace();
       const h = harness(cwd);
@@ -1902,18 +2200,18 @@ describe("verdict:query protocol", () => {
       swapPreservingMtime(target, fixed);
 
       const q = only(h.query());
-      expect(q.result).toBe("pending");
+      expect(q.result).toBe("unverified");
       expect(q.reason).toContain("unattributed changes");
 
-      const reason = stopResult(await h.emit("session_stop"));
-      expect(reason).toBeDefined();
-      expect(reason).toContain("not verified");
+      // No block loop over missing authorship: the turn settles unverified.
+      expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
 
-      // The swap is unattributed, so re-verification asks once and then covers it.
+      // Re-verification still runs and reviews the swap; it just can never approve it.
       const confirmsBefore = h.selectCount();
       await h.emit("tool_call", verifierSpawn);
-      expect(h.selectCount()).toBe(confirmsBefore + 1);
+      expect(h.selectCount()).toBe(confirmsBefore);
       expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+      expect(only(h.query()).result).toBe("unverified");
     }
   });
 
@@ -1946,7 +2244,7 @@ describe("verdict:query protocol", () => {
     expect(q.revision).toBe(revision);
   });
 
-  test("a swap of an undeclared file after the receipt enters the re-verified revision paths", async () => {
+  test("a swap of an undeclared file after the receipt is collected on re-verification and stays unverified", async () => {
     for (const mode of ["once", "on"] as const) {
       const cwd = makeWorkspace();
       const other = path.join(cwd, "src", "b.ts");
@@ -1961,11 +2259,13 @@ describe("verdict:query protocol", () => {
       await h.emit("tool_call", verifierSpawn);
 
       swapPreservingMtime(other, fixed, "BRAVO\n");
-      expect(stopResult(await h.emit("session_stop"))).toBeDefined();
+      expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+      expect(only(h.query()).result).toBe("unverified");
 
       await h.emit("tool_call", verifierSpawn);
       expect(currentState(cwd).paths).toContain("src/b.ts");
       expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+      expect(only(h.query()).result).toBe("unverified");
     }
   });
 
@@ -1995,13 +2295,11 @@ describe("verdict:query protocol", () => {
         verdictExtension(h.pi as never);
         await h.command(mode);
         await h.emit("tool_call", editCall("src/a.ts"));
-        const target = path.join(cwd, "src", "a.ts");
-        fs.writeFileSync(target, "changed\n", "utf8");
-        const fixed = new Date(1700000000000);
-        fs.utimesSync(target, fixed, fixed);
 
         const v1 = await h.verifierSpawnManual();
-        swapPreservingMtime(target, fixed);
+        // An attributed write between the spawns moves the revision; the receipt
+        // ordering below is then decided by spawn parentage, not by authorship.
+        await h.emit("tool_call", editCall("src/a.ts"));
         const v2 = await h.verifierSpawnManual();
 
         h.deliverReceipt(v2, latest, v2.revision);
@@ -2068,7 +2366,6 @@ describe("verdict:query protocol", () => {
       verdictExtension(h.pi as never);
       await h.command(mode);
       await h.emit("tool_call", editCall("src/a.ts"));
-      fs.writeFileSync(path.join(cwd, "src", "a.ts"), "changed\n", "utf8");
       await h.emit("tool_call", verifierSpawn);
 
       let injected = false;
@@ -2082,7 +2379,7 @@ describe("verdict:query protocol", () => {
       h.setResolveHook(null);
       expect(first.result).toBe("verified");
 
-      expect(only(h.query()).result).toBe("pending");
+      expect(only(h.query()).result).toBe("unverified");
     }
   });
 
@@ -2105,7 +2402,7 @@ describe("verdict:query protocol", () => {
     }
   });
 
-  test("a file created by write, deleted by shell, approved, then recreated by shell is pending", async () => {
+  test("a file created by write, deleted by shell, then recreated by shell settles unverified", async () => {
     for (const mode of ["once", "on"] as const) {
       const cwd = makeWorkspace();
       const h = harness(cwd);
@@ -2120,8 +2417,9 @@ describe("verdict:query protocol", () => {
       expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
 
       fs.writeFileSync(target, "v2 from shell\n", "utf8");
-      // Armed `on` collects it as unattributed (pending); disarmed `once` just drops the approval (off).
-      expect(only(h.query()).result).toBe(mode === "once" ? "off" : "pending");
+      // The shell deletion already kept the revision unverified in both modes (so `once`
+      // never disarmed); the recreation is collected the same way.
+      expect(only(h.query()).result).toBe("unverified");
     }
   });
 
@@ -2199,7 +2497,7 @@ describe("verdict:query protocol", () => {
     }
   });
 
-  test("reset re-primes the base: an external file after reset is pending and reviewed", async () => {
+  test("reset re-primes the base: an external file after reset is pending until reviewed", async () => {
     for (const mode of ["once", "on"] as const) {
       const cwd = makeWorkspace();
       const h = harness(cwd);
@@ -2285,7 +2583,7 @@ describe("verdict:query protocol", () => {
     }
   });
 
-  test("case-only rename with same-size swap and restored mtime drops approval and re-verifies once in paths", async () => {
+  test("case-only rename with same-size swap and restored mtime drops approval and settles unverified", async () => {
     if (process.platform !== "win32") return;
     const cwd = makeWorkspace();
     const lower = path.join(cwd, "src", "a.ts");
@@ -2311,13 +2609,15 @@ describe("verdict:query protocol", () => {
     const q = only(h.query());
     expect(q.result).toBe("pending");
     expect(q.paths).toEqual([]);
-    expect(stopResult(await h.emit("session_stop"))).toBeDefined();
+    // New baseline after the approval: the renamed revision gets its one review ask.
+    expect(stopResult(await h.emit("session_stop"))).toContain("one normal review");
 
     const selectsBefore = h.selectCount();
     await h.emit("tool_call", verifierSpawn);
-    expect(h.selectCount()).toBe(selectsBefore + 1);
+    expect(h.selectCount()).toBe(selectsBefore);
     expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
-    expect(only(h.query()).paths).toEqual(["src/A.ts"]);
+    expect(only(h.query()).result).toBe("unverified");
+    expect(only(h.query()).paths).toEqual([]);
   });
 
   test("an observed write with different folder case than disk is not unattributed (win32)", async () => {
@@ -2340,7 +2640,7 @@ describe("verdict:query protocol", () => {
     expect(q.paths).toEqual(["src/novo.ts"]);
   });
 
-  test("alternating subagents on the same file and a human-confirmed edit keep single authorship records", async () => {
+  test("alternating subagents on the same file keep single authorship records; a shell change stays unattributed", async () => {
     {
       const cwd = makeWorkspace();
       const target = path.join(cwd, "src", "shared.ts");
@@ -2364,15 +2664,19 @@ describe("verdict:query protocol", () => {
       await h.emit("tool_call", editCall("src/a.ts"));
       fs.writeFileSync(path.join(cwd, "src", "b.ts"), "shell\n", "utf8");
       await h.emit("tool_call", verifierSpawn);
-      expect(h.selectCount()).toBe(1);
+      expect(h.selectCount()).toBe(0);
 
+      // A later attributed edit does not retroactively author the earlier shell change:
+      // the provisional predates this call, so both records stay and it remains unverified.
       await h.emit("tool_call", editCall("src/b.ts"));
       const q = only(h.query());
-      expect(q.authors).toContain("human");
+      expect(q.authors).toContain("unknown");
       expect(q.authors).toContain("test/openai");
+      expect(q.result).toBe("unverified");
       await h.emit("tool_call", verifierSpawn);
-      expect(h.selectCount()).toBe(1);
+      expect(h.selectCount()).toBe(0);
       expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+      expect(only(h.query()).result).toBe("unverified");
     }
   });
 
@@ -2685,80 +2989,1458 @@ describe("verdict:query protocol", () => {
     expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
   });
 
-  test("agent answer: shell formatter approves in once and on, with authors everywhere", async () => {
+  test("shell formatter change is reviewed in once and on, recorded with candidates, and settles unverified", async () => {
     for (const mode of ["once", "on"] as const) {
       const cwd = makeWorkspace();
       const h = harness(cwd);
       verdictExtension(h.pi as never);
       await h.command(mode);
-      h.setSelectAnswer(UNKNOWN_AUTHOR_LABELS.agent);
 
       await h.emit("tool_call", { toolName: "bash", input: { command: "formatter" } });
       fs.writeFileSync(path.join(cwd, "src", "fmt.ts"), "formatted\n", "utf8");
       await h.emit("tool_call", verifierSpawn);
 
-      expect(h.lastSelectOptions()).toContain(UNKNOWN_AUTHOR_LABELS.agent);
-      expect(currentState(cwd).authors).toEqual([{ path: "src/fmt.ts", model: "test/openai" }]);
+      expect(h.selectCount()).toBe(0);
+      const state = currentState(cwd);
+      expect(state.authors).toEqual([{ path: "src/fmt.ts", model: null }]);
+      expect(state.candidates).toEqual(["test/openai"]);
       expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
 
       const q = only(h.query());
-      expect(q.result).toBe("verified");
-      expect(q.authors).toContain("test/openai");
+      expect(q.result).toBe("unverified");
+      expect(q.authors).toEqual(["unknown"]);
 
       await h.command("status");
-      expect(h.notices.at(-1) ?? "").toContain("authors: test/openai");
+      expect(h.notices.at(-1) ?? "").toContain("authors: unknown");
+      expect(h.notices.at(-1) ?? "").toContain("candidates: test/openai");
     }
   });
 
-  test("agent answer: a same-family candidate makes the main fallback ask for acceptance", async () => {
+  test("an unattributed change never reaches the fallback acceptance dialog", async () => {
     const cwd = makeWorkspace();
     const h = harness(cwd);
     verdictExtension(h.pi as never);
     await h.command("once");
-    h.setSelectAnswer(UNKNOWN_AUTHOR_LABELS.agent);
 
     await h.emit("tool_call", { toolName: "bash", input: { command: "formatter" } });
     fs.writeFileSync(path.join(cwd, "src", "fmt.ts"), "formatted\n", "utf8");
     const spawn = await h.verifierSpawnManual();
     h.deliverProviderFailure(spawn, usageLimitMessage);
 
+    // No author, no approval possible: the useless acceptance is refused up front,
+    // before any dialog — while attributed revisions keep the normal policy below.
     const confirmsBefore = h.confirmCount();
-    expect(toolBlocked(await mainWriteReceipt(h, cwd))).toBe(false);
-    expect(h.confirmCount()).toBe(confirmsBefore + 1);
+    const refused = (await mainWriteReceipt(h, cwd)) as { reason?: string };
+    expect(toolBlocked(refused)).toBe(true);
+    expect(refused.reason ?? "").toContain("unattributed changes");
+    expect(h.confirmCount()).toBe(confirmsBefore);
     expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
 
     const q = only(h.query());
-    expect(q.result).toBe("verified");
-    expect(q.reviewer).toBe("main");
-    expect(q.independent).toBe(false);
-    expect(q.authors).toContain("test/openai");
+    expect(q.result).toBe("unverified");
+    expect(q.reviewer).toBeNull();
+    expect(q.authors).toEqual(["unknown"]);
   });
 
-  test("agent answer: the verifier cannot approve its own shell change through the agent answer", async () => {
+  test("the verifier's own shell change is collected and can never approve, with no spawn block", async () => {
     const cwd = makeWorkspace();
     const h = harness(cwd);
     verdictExtension(h.pi as never);
     await h.command("once");
-    h.setSelectAnswer(UNKNOWN_AUTHOR_LABELS.agent);
 
     await h.emit("tool_call", { toolName: "bash", input: { command: "formatter" } });
     fs.writeFileSync(path.join(cwd, "src", "a.ts"), "formatted\n", "utf8");
     const spawn = await h.verifierSpawnManual();
-    expect(h.lastSelectOptions()).toContain(UNKNOWN_AUTHOR_LABELS.agent);
+    expect(h.selectCount()).toBe(0);
 
     h.deliverVerifierBash(spawn, "src/b.ts");
     h.deliverReceipt(spawn, "pass", spawn.revision);
 
-    expect(stopResult(await h.emit("session_stop"))).toBeDefined();
-    expect(only(h.query()).result).toBe("pending");
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query()).result).toBe("unverified");
 
-    let blocked = false;
-    try {
-      await h.verifierSpawnManual();
-    } catch {
-      blocked = true;
+    // A fresh verifier spawn is allowed (it reviews again); it just never approves.
+    const again = await h.verifierSpawnManual();
+    expect(again.toolCallId).toBeTruthy();
+    expect(h.selectCount()).toBe(0);
+  });
+
+  test("scan-ignored transient logs never enter the revision, but an explicit log write counts", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.mkdirSync(path.join(cwd, "logs"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "logs", "run.log"), "churn\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "test-results"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "test-results", "out.txt"), "churn\n", "utf8");
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    let q = only(h.query());
+    expect(q.result).toBe("verified");
+    expect(q.paths).toEqual(["src/a.ts"]);
+
+    // An explicitly written log is a relevant write and enters the next revision.
+    await h.emit("tool_call", { toolName: "write", input: { path: "notes.log", content: "kept\n" } });
+    q = only(h.query());
+    expect(q.changes).toBe(1);
+    expect(q.authors).toEqual(["test/openai"]);
+
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    q = only(h.query());
+    expect(q.result).toBe("verified");
+    expect(q.paths).toEqual(expect.arrayContaining(["src/a.ts", "notes.log"]));
+
+    // Drift in that explicitly approved log drops the remembered approval too:
+    // pending until the one review is asked at turn end, then unverified.
+    fs.writeFileSync(path.join(cwd, "notes.log"), "drift\n", "utf8");
+    expect(only(h.query()).result).toBe("pending");
+    expect(stopResult(await h.emit("session_stop"))).toContain("one normal review");
+    expect(only(h.query()).result).toBe("unverified");
+  });
+
+  test("maestro_locate_project is innocent discovery: allowed without root and never a candidate", async () => {
+    const { vault } = makeVaultWithProjects();
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    expect(
+      toolBlocked(await h.emit("tool_call", { toolName: "maestro_locate_project", input: { name: "proj-a" } })),
+    ).toBe(false);
+
+    const cwd = makeWorkspace();
+    const h2 = harness(cwd);
+    verdictExtension(h2.pi as never);
+    await h2.command("on");
+    await h2.emit("tool_call", { toolName: "maestro_locate_project", input: { name: "proj-a" } });
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+    await h2.emit("tool_call", verifierSpawn);
+    expect(currentState(cwd).candidates).toEqual([]);
+    expect(currentState(cwd).authors).toEqual([{ path: "src/manual.ts", model: null }]);
+  });
+
+  test("an explicitly written test-results source altered after the verifier spawn cannot stay verified", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", {
+      toolName: "write",
+      input: { path: "test-results/config.ts", content: "export const x = 1;\n" },
+    });
+    await h.emit("tool_call", verifierSpawn);
+
+    // External drift after the review photograph: reviewed explicitly, so no
+    // transient filtering may hide it — the revision must fall to unverified.
+    fs.writeFileSync(path.join(cwd, "test-results", "config.ts"), "export const x = 2;\n", "utf8");
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query()).result).toBe("unverified");
+  });
+
+  test("external drift on an explicitly written log survives a later agent edit (onset)", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", { toolName: "write", input: { path: "logs/audit.log", content: "line1\n" } });
+    fs.appendFileSync(path.join(cwd, "logs", "audit.log"), "external\n", "utf8");
+    // The agent edits the same log before any scan: the drift already present at
+    // onset must stay as its own unattributed record, not be absorbed by the edit.
+    await h.emit("tool_call", editCall("logs/audit.log"));
+    await h.emit("tool_call", verifierSpawn);
+
+    const authors = (currentState(cwd).authors as { path: string; model: string | null }[]).filter(
+      (a) => a.path === "logs/audit.log",
+    );
+    expect(authors).toContainEqual({ path: "logs/audit.log", model: null });
+    expect(authors).toContainEqual({ path: "logs/audit.log", model: "test/openai" });
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query()).result).toBe("unverified");
+  });
+
+  test("a divergent batch declaration refuses silent executors even with a default root", async () => {
+    const cwd = makeWorkspace();
+    const other = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    expect(h.query()[0]?.pinned).toBe(false);
+
+    const refused = (await h.emit("tool_call", {
+      toolName: "task",
+      input: {
+        tasks: [
+          { agent: "worker", task: `Project root: ${other}\nedit a` },
+          { agent: "worker", task: "edit b" },
+        ],
+      },
+    })) as { reason?: string };
+    expect(toolBlocked(refused)).toBe(true);
+    expect(refused.reason ?? "").toContain("Every executor must declare");
+    expect(h.query()[0]?.root).toBe(path.resolve(cwd));
+  });
+
+  test("a mixed relative+absolute patch cannot switch away from the current root", async () => {
+    const cwd = makeWorkspace();
+    const other = makeWorkspace();
+    fs.mkdirSync(path.join(other, ".git"), { recursive: true });
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    const patch = [
+      "*** Update File: src/a.ts",
+      "-old",
+      "+new",
+      `*** Update File: ${path.join(other, "src", "b.ts")}`,
+      "-old",
+      "+new",
+    ].join("\n");
+    const refused = (await h.emit("tool_call", {
+      toolName: "apply_patch",
+      input: { input: patch },
+    })) as { reason?: string };
+    expect(toolBlocked(refused)).toBe(true);
+    expect(refused.reason ?? "").toContain("several project roots");
+    expect(h.query()[0]?.root).toBe(path.resolve(cwd));
+  });
+
+  test("git-tracked logs changed by shell are never transient-filtered (one batched index check)", async () => {
+    const cwd = makeWorkspace();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+    expect(git("init", "-q").status).toBe(0);
+    fs.writeFileSync(path.join(cwd, "example.log"), "tracked\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "test-results"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "test-results", "output.json"), "{}\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "notes.log"), "before\n", "utf8");
+    expect(git("add", "example.log", "test-results/output.json").status).toBe(0);
+
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    fs.appendFileSync(path.join(cwd, "example.log"), "drift\n", "utf8");
+    fs.appendFileSync(path.join(cwd, "test-results", "output.json"), "drift\n", "utf8");
+    fs.appendFileSync(path.join(cwd, "notes.log"), "after\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "logs"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "logs", "untracked.log"), "churn\n", "utf8");
+
+    await h.emit("tool_call", verifierSpawn);
+    const paths = currentState(cwd).paths as string[];
+    expect(paths).toContain("example.log");
+    expect(paths).toContain("test-results/output.json");
+    expect(paths).toContain("notes.log");
+    expect(paths).not.toContain("logs/untracked.log");
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query()).result).toBe("unverified");
+  });
+
+  test("query reads pending before the one review is asked, and asking settles the same revision without a second ask", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+
+    // Reads never consume the attempt: pending twice, then the stop still asks once.
+    expect(only(h.query()).result).toBe("pending");
+    expect(only(h.query()).result).toBe("pending");
+    expect(stopResult(await h.emit("session_stop"))).toContain("one normal review");
+    expect(only(h.query()).result).toBe("unverified");
+
+    // Same revision, second stop without spawning: no second ask, settles unverified.
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query()).result).toBe("unverified");
+  });
+
+  test("onset preserves external drift on a tracked log before the first scan", async () => {
+    const cwd = makeWorkspace();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+    expect(git("init", "-q").status).toBe(0);
+    fs.mkdirSync(path.join(cwd, "logs"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "logs", "audit.log"), "line1\n", "utf8");
+    expect(git("add", "logs/audit.log").status).toBe(0);
+
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    // External drift lands, then the agent edits another line before any scan:
+    // the tracked-batch check at onset must keep the drift unattributed.
+    fs.appendFileSync(path.join(cwd, "logs", "audit.log"), "external\n", "utf8");
+    await h.emit("tool_call", editCall("logs/audit.log"));
+    await h.emit("tool_call", verifierSpawn);
+
+    const authors = (currentState(cwd).authors as { path: string; model: string | null }[]).filter(
+      (a) => a.path === "logs/audit.log",
+    );
+    expect(authors).toContainEqual({ path: "logs/audit.log", model: null });
+    expect(authors).toContainEqual({ path: "logs/audit.log", model: "test/openai" });
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query()).result).toBe("unverified");
+  });
+});
+
+describe("verdict:health protocol", () => {
+  const only = (responses: VerdictHealthResponse[]): VerdictHealthResponse => {
+    expect(responses).toHaveLength(1);
+    return responses[0];
+  };
+
+  test("answers mode/root/pinned of the owning session while off", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.emit("session_start");
+
+    expect(only(h.health())).toEqual({
+      version: 1,
+      sessionId: SESSION,
+      mode: "off",
+      root: null,
+      pinned: false,
+      pinnedBy: null,
+      roots: [],
+    });
+  });
+
+  test("answers the current binding after arming with a folder", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command(`on ${cwd}`);
+
+    expect(only(h.health())).toEqual({
+      version: 1,
+      sessionId: SESSION,
+      mode: "on",
+      root: path.resolve(cwd),
+      pinned: true,
+      pinnedBy: "operator",
+      roots: [{ root: path.resolve(cwd), state: "active" }],
+    });
+  });
+
+  test("stays silent for a foreign session and for a subagent instance", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.emit("session_start");
+
+    expect(h.health("other-session")).toEqual([]);
+
+    h.ctx.agent.kind = "sub";
+    await h.emit("session_start");
+    expect(h.health()).toEqual([]);
+  });
+
+  test("ignores malformed and strange requests without answering or throwing", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.emit("session_start");
+
+    const answered: VerdictHealthResponse[] = [];
+    const respond = (health: VerdictHealthResponse): void => {
+      answered.push(health);
+    };
+    for (const payload of [
+      null,
+      "health",
+      42,
+      [],
+      {},
+      { version: 2, sessionId: SESSION, respond },
+      { version: "1", sessionId: SESSION, respond },
+      { version: 1, sessionId: 42, respond },
+      { version: 1, sessionId: "", respond },
+      { version: 1, sessionId: SESSION },
+      { version: 1, sessionId: SESSION, respond: "yes" },
+      { version: 1, sessionId: "other", respond },
+    ]) {
+      h.emitRawHealth(payload);
     }
-    expect(blocked).toBe(true);
-    expect(h.lastSelectOptions()).not.toContain(UNKNOWN_AUTHOR_LABELS.agent);
+    expect(answered).toEqual([]);
+
+    // Extra fields do not break an otherwise valid request.
+    h.emitRawHealth({ version: 1, sessionId: SESSION, respond, extra: { nested: true } });
+    expect(only(answered).sessionId).toBe(SESSION);
+  });
+
+  test("a throwing respond callback is contained and later calls still answer", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.emit("session_start");
+
+    h.emitRawHealth({
+      version: 1,
+      sessionId: SESSION,
+      respond: () => {
+        throw new Error("caller boom");
+      },
+    });
+    expect(only(h.health()).mode).toBe("off");
+  });
+
+  test("health has no side effects: no state rewrite, no entries, no once spend", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command(`once ${cwd}`);
+
+    const stateFile = path.join(sessionDir(cwd, SESSION), "current.json");
+    const stateBefore = fs.readFileSync(stateFile, "utf8");
+    const entriesBefore = h.entries.length;
+
+    expect(only(h.health()).mode).toBe("once");
+    expect(only(h.health()).mode).toBe("once");
+
+    expect(fs.readFileSync(stateFile, "utf8")).toBe(stateBefore);
+    expect(h.entries).toHaveLength(entriesBefore);
+    expect(fs.existsSync(path.join(sessionDir(cwd, SESSION), "receipt.json"))).toBe(false);
+    expect(only(h.query()).mode).toBe("once");
+  });
+});
+
+describe("verdict doctor", () => {
+  type DoctorHarness = { notices: string[]; command: (args: string) => unknown };
+  const doctorNotice = async (h: DoctorHarness): Promise<string> => {
+    const before = h.notices.length;
+    await h.command("doctor");
+    expect(h.notices.length).toBe(before + 1);
+    return h.notices[h.notices.length - 1];
+  };
+
+  test("works while off and writes nothing", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+
+    const notice = await doctorNotice(h);
+    expect(notice).toContain("Verdict doctor:");
+    expect(notice).toContain("mode: off");
+    expect(notice).toContain(`sessão ${SESSION}`);
+    expect(notice).toContain("<não selecionada>");
+    expect(notice).toContain("maestro: indisponível/incompatível");
+    expect(notice).toContain("pronto para armar");
+    expect(h.entries).toEqual([]);
+    expect(fs.existsSync(path.join(sessionDir(cwd, SESSION), "current.json"))).toBe(false);
+  });
+
+  test("shows valid root, pinned binding and resolved verifier when armed", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    const notice = await doctorNotice(h);
+    expect(notice).toContain(`raiz: ${path.resolve(cwd)} — válida; pinned: não`);
+    expect(notice).toContain("modelo principal efetivo: test/openai (família test/openai)");
+    expect(notice).toContain("verifier (@verifier): anthropic (família anthropic)");
+    expect(notice).toContain("não é autenticação");
+    expect(notice).toContain("prontidão: pronto");
+  });
+
+  test("spends no once and rewrites no state", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command(`once ${cwd}`);
+
+    const stateFile = path.join(sessionDir(cwd, SESSION), "current.json");
+    const stateBefore = fs.readFileSync(stateFile, "utf8");
+    const entriesBefore = h.entries.length;
+
+    await doctorNotice(h);
+
+    expect(fs.readFileSync(stateFile, "utf8")).toBe(stateBefore);
+    expect(h.entries).toHaveLength(entriesBefore);
+    expect(only(h.query()).mode).toBe("once");
+  });
+
+  const only = (responses: VerdictQueryResponse[]): VerdictQueryResponse => {
+    expect(responses).toHaveLength(1);
+    return responses[0];
+  };
+
+  test("flags a deleted root as invalid with a concrete fix", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command(`on ${cwd}`);
+    fs.rmSync(cwd, { recursive: true, force: true });
+
+    const notice = await doctorNotice(h);
+    expect(notice).toContain("INVÁLIDA (não existe ou não é diretório)");
+    expect(notice).toContain("raiz inválida: rode /verdict on|once <pasta absoluta existente>");
+  });
+
+  test("flags an unresolved @verifier with a concrete fix", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    h.setResolveModel(() => null);
+
+    const notice = await doctorNotice(h);
+    expect(notice).toContain("verifier (@verifier): <não resolvido>");
+    expect(notice).toContain("adicione verifier em modelRoles");
+    expect(notice).toContain("pendências");
+  });
+
+  test("reports a family conflict from the observed author, not from the principal", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    // Families by bare model name: principal test/openai -> "openai", while the
+    // observed subagent author test/anthropic -> "anthropic", the verifier's family.
+    h.setFamilyModel((model) => String(model).split("/").pop() ?? "");
+    await h.command("on");
+    await h.subagentWrite("worker", "src/a.ts", "test", "anthropic");
+
+    const notice = await doctorNotice(h);
+    expect(notice).toContain("autores observados: test/anthropic (família anthropic)");
+    expect(notice).toContain("CONFLITO de família: test/anthropic");
+    expect(notice).toContain("configure @verifier de outra família");
+  });
+
+  test("detects a responding Maestro and treats a malformed answer as unavailable", async () => {
+    const cwd = makeWorkspace();
+    const bus = new Map<string, Set<(data: unknown) => void>>();
+    const h = harness(cwd, SESSION, { bus });
+    verdictExtension(h.pi as never);
+    await h.emit("session_start");
+
+    let maestroAnswer: unknown = { version: 1, sessionId: SESSION, mode: "on", root: null, pinned: false };
+    h.pi.events.on("maestro:health", (data: unknown) => {
+      if (data && typeof data === "object" && "respond" in data && typeof data.respond === "function") {
+        data.respond(maestroAnswer);
+      }
+    });
+
+    expect(await doctorNotice(h)).toContain("maestro: presente nesta sessão (mode on, root null, pinned não)");
+
+    maestroAnswer = { version: 1, sessionId: "other", mode: "on", root: null, pinned: false };
+    expect(await doctorNotice(h)).toContain("maestro: indisponível/incompatível");
+  });
+
+  test("in a foreign session context it reports unavailable without leaking the owner binding", async () => {
+    const cwd = makeWorkspace();
+    const bus = new Map<string, Set<(data: unknown) => void>>();
+    const h = harness(cwd, SESSION, { bus });
+    verdictExtension(h.pi as never);
+    await h.emit("session_start");
+    await h.command("on");
+    await h.emit("tool_call", editCall("src/a.ts"));
+
+    const probed: string[] = [];
+    h.pi.events.on("maestro:health", (data: unknown) => {
+      if (data && typeof data === "object" && "sessionId" in data && typeof data.sessionId === "string") {
+        probed.push(data.sessionId);
+      }
+    });
+
+    const stateFile = path.join(sessionDir(cwd, SESSION), "current.json");
+    const stateBefore = fs.readFileSync(stateFile, "utf8");
+    const entriesBefore = h.entries.length;
+
+    // Doctor invoked from session B's context while session A owns the binding,
+    // with no new session_start in between.
+    h.setSessionId("session-b");
+    const notice = await doctorNotice(h);
+    expect(notice).toContain("indisponível nesta sessão (session-b)");
+    expect(notice).not.toContain(path.resolve(cwd));
+    expect(notice).not.toContain("test/openai");
+    expect(notice).not.toContain("autores observados");
+    expect(probed).toEqual([]);
+    expect(fs.readFileSync(stateFile, "utf8")).toBe(stateBefore);
+    expect(h.entries).toHaveLength(entriesBefore);
+
+    // The owner session is untouched: back in it, health still answers its binding.
+    h.setSessionId(SESSION);
+    expect(only(h.health())).toMatchObject({ mode: "on", root: path.resolve(cwd) });
+  });
+
+  test("a pinned root that cannot be stat'ed is reported unavailable instead of aborting the doctor", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    // A restored pin that stat cannot read (invalid path bytes throw on stat).
+    h.branch.push({
+      type: "custom",
+      customType: "bsk.verdict",
+      data: { mode: "on", root: `${cwd}\0blocked`, pinned: true },
+    });
+    await h.emit("session_start");
+
+    const notice = await doctorNotice(h);
+    expect(notice).toContain("Verdict doctor:");
+    expect(notice).toContain("indisponível (falha ao consultar pasta)");
+    expect(notice).toContain("raiz indisponível (falha ao consultar pasta)");
+    expect(notice).toContain("verifique caminho e acesso");
+  });
+});
+
+describe("multiple roots per session (etapa 9)", () => {
+  const taskLine = (root: string) => ({
+    toolName: "task",
+    input: { tasks: [{ agent: "worker", task: `Project root: ${root}\nedit` }] },
+  });
+  type Emitter = { emit: (event: string, payload?: unknown) => Promise<unknown> };
+  const approve = async (h: Emitter, file: string): Promise<void> => {
+    await h.emit("tool_call", editCall(file));
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+  };
+
+  test("A approved, B approved, per-root query returns each root with its own paths", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    expect(h.query()[0]?.pinnedBy).toBe("delegation");
+    await approve(h, path.join(a, "src", "a.ts"));
+
+    await h.emit("tool_call", taskLine(b));
+    await approve(h, path.join(b, "src", "b.ts"));
+
+    const qa = h.query(undefined, a)[0];
+    expect(qa?.result).toBe("verified");
+    expect(qa?.root).toBe(path.resolve(a));
+    expect(qa?.paths).toEqual(["src/a.ts"]);
+    const qb = h.query(undefined, b)[0];
+    expect(qb?.result).toBe("verified");
+    expect(qb?.paths).toEqual(["src/b.ts"]);
+    expect(h.health()[0]?.roots).toEqual([
+      { root: path.resolve(b), state: "active" },
+      { root: path.resolve(a), state: "parked" },
+    ]);
+    await h.command("status");
+    expect(h.notices[h.notices.length - 1]).toContain(path.resolve(a));
+    await h.command("doctor");
+    expect(h.notices[h.notices.length - 1]).toContain("raízes guardadas");
+    expect(h.notices[h.notices.length - 1]).toContain(path.resolve(a));
+  });
+
+  test("returning to an approved root needs no new review; a later change there drops only that root", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await approve(h, path.join(a, "src", "a.ts"));
+    await h.emit("tool_call", taskLine(b));
+    await approve(h, path.join(b, "src", "b.ts"));
+
+    await h.emit("tool_call", taskLine(a));
+    const back = h.query()[0];
+    expect(back?.result).toBe("verified");
+    expect(back?.paths).toEqual(["src/a.ts"]);
+
+    await h.emit("tool_call", taskLine(b));
+    fs.writeFileSync(path.join(a, "src", "a.ts"), "changed-longer\n", "utf8");
+    expect(h.query(undefined, a)[0]?.result).not.toBe("verified");
+    const qb = h.query(undefined, b)[0];
+    expect(qb?.result).toBe("verified");
+    expect(qb?.paths).toEqual(["src/b.ts"]);
+  });
+
+  test("pending A parked by switching to B blocks turn end citing A and never disarms once as approved", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    await h.emit("tool_call", taskLine(b));
+    await h.emit("tool_call", editCall(path.join(b, "src", "b.ts")));
+    await h.emit("tool_call", verifierSpawn);
+
+    const first = stopResult(await h.emit("session_stop"));
+    expect(first).toContain(path.resolve(a));
+    expect(h.query()[0]?.mode).toBe("once");
+    expect(stopResult(await h.emit("session_stop"))).toContain(path.resolve(a));
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+
+    const qa = h.query(undefined, a)[0];
+    expect(qa?.result).toBe("pending");
+    expect(qa?.changes).toBe(1);
+    await h.command("status");
+    expect(h.notices[h.notices.length - 1]).toContain("unverified:parked-pending");
+  });
+
+  test("once: receipt-approved A parked, B approved at stop, both roots still answer verified after disarm", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    await h.emit("tool_call", verifierSpawn);
+    await h.emit("tool_call", taskLine(b));
+    await h.emit("tool_call", editCall(path.join(b, "src", "b.ts")));
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+
+    expect(h.query()[0]?.mode).toBe("off");
+    const qa = h.query(undefined, a)[0];
+    expect(qa?.result).toBe("verified");
+    expect(qa?.paths).toEqual(["src/a.ts"]);
+    const qb = h.query(undefined, b)[0];
+    expect(qb?.result).toBe("verified");
+    expect(qb?.paths).toEqual(["src/b.ts"]);
+
+    // After the once disarm, A was promoted to a remembered approval at B's stop:
+    // changing A on disk must drop it, by disk comparison, not by receipt replay.
+    fs.writeFileSync(path.join(a, "src", "a.ts"), "changed-longer\n", "utf8");
+    expect(h.query(undefined, a)[0]?.result).toBe("off");
+    expect(h.query(undefined, b)[0]?.result).toBe("verified");
+  });
+
+  test("on mode: parked receipt-approved A is promoted at B's approving stop and settles clean on return", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    await h.emit("tool_call", verifierSpawn);
+    await h.emit("tool_call", taskLine(b));
+    await approve(h, path.join(b, "src", "b.ts"));
+
+    const qa = h.query(undefined, a)[0];
+    expect(qa?.result).toBe("verified");
+    expect(qa?.paths).toEqual(["src/a.ts"]);
+
+    // Promotion cleared A's mutations at B's stop: switching back and stopping
+    // settles clean on the remembered approval instead of re-verifying a receipt.
+    await h.emit("tool_call", taskLine(a));
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    await h.command("status");
+    expect(h.notices[h.notices.length - 1]).toContain("outcome: clean");
+    expect(h.query()[0]?.result).toBe("verified");
+  });
+
+  test("parked unknown-author with its one review already attempted settles unverified without blocking", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    fs.writeFileSync(path.join(a, "src", "shell.ts"), "shell\n", "utf8");
+    await h.emit("tool_call", verifierSpawn);
+    await h.emit("tool_call", taskLine(b));
+
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    await h.command("status");
+    const notice = h.notices[h.notices.length - 1];
+    expect(notice).toContain("unverified:parked-pending");
+    expect(notice).toContain(path.resolve(a));
+  });
+
+  test("a receipt observed for A never approves B", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    const spawn = await h.verifierSpawnManual();
+    h.deliverReceipt(spawn, "pass", spawn.revision);
+    expect(h.query()[0]?.result).toBe("verified");
+
+    await h.emit("tool_call", taskLine(b));
+    await h.emit("tool_call", editCall(path.join(b, "src", "b.ts")));
+    expect(stopResult(await h.emit("session_stop"))).toBeDefined();
+    expect(h.query()[0]?.result).toBe("pending");
+    const qa = h.query(undefined, a)[0];
+    expect(qa?.result).toBe("verified");
+    expect(qa?.paths).toEqual(["src/a.ts"]);
+  });
+
+  test("an operator-pinned root never switches, by delegation or by destination", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(b, ".git"), { recursive: true });
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command(`on "${a}"`);
+    expect(h.query()[0]?.pinnedBy).toBe("operator");
+
+    const byTask = (await h.emit("tool_call", taskLine(b))) as { reason?: string };
+    expect(toolBlocked(byTask)).toBe(true);
+    expect(byTask.reason ?? "").toContain("operator");
+    const byDest = await h.emit("tool_call", editCall(path.join(b, "src", "b.ts")));
+    expect(toolBlocked(byDest)).toBe(true);
+    expect(h.query()[0]?.root).toBe(path.resolve(a));
+  });
+
+  test("a running subagent blocks switching until its lifecycle ends", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    const spawn = await h.verifierSpawnManual();
+    h.pi.events.emit("task:subagent:lifecycle", {
+      id: "run-1",
+      parentToolCallId: spawn.toolCallId,
+      agent: "worker",
+      status: "started",
+    });
+
+    const refused = (await h.emit("tool_call", taskLine(b))) as { reason?: string };
+    expect(toolBlocked(refused)).toBe(true);
+    expect(refused.reason ?? "").toContain("subagent is still running");
+    expect(h.query()[0]?.root).toBe(path.resolve(a));
+
+    h.pi.events.emit("task:subagent:lifecycle", { id: "run-1", status: "completed" });
+    expect(toolBlocked(await h.emit("tool_call", taskLine(b)))).toBe(false);
+    expect(h.query()[0]?.root).toBe(path.resolve(b));
+  });
+
+  test("a late subagent write for A lands in parked A while B is active", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    const spawn = await h.verifierSpawnManual();
+    await h.emit("tool_call", taskLine(b));
+
+    const lateFile = path.join(a, "src", "late.ts");
+    h.pi.events.emit("task:subagent:lifecycle", {
+      id: "late-1",
+      parentToolCallId: spawn.toolCallId,
+      agent: "worker",
+      status: "started",
+    });
+    h.pi.events.emit("task:subagent:event", {
+      id: "late-1",
+      event: {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "test",
+          model: "openai",
+          content: [{ type: "toolCall", id: "w1", name: "write", arguments: { path: lateFile, content: "late\n" } }],
+        },
+      },
+    });
+    fs.mkdirSync(path.dirname(lateFile), { recursive: true });
+    fs.writeFileSync(lateFile, "late\n", "utf8");
+    h.pi.events.emit("task:subagent:event", {
+      id: "late-1",
+      event: { type: "tool_execution_end", toolName: "write", toolCallId: "w1", isError: false },
+    });
+    h.pi.events.emit("task:subagent:lifecycle", { id: "late-1", status: "completed" });
+
+    const qa = h.query(undefined, a)[0];
+    expect(qa?.result).toBe("pending");
+    expect(qa?.changes).toBe(1);
+    expect(qa?.authors).toEqual(["test/openai"]);
+    expect(h.query()[0]?.result).toBe("clean");
+  });
+
+  test("root inside another root (A and A/sub) resolves to the outer root", async () => {
+    const a = makeWorkspace();
+    const sub = path.join(a, "sub");
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    const h = harness(a, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await approve(h, path.join(a, "src", "a.ts"));
+
+    // Declaring the inner folder does not create a second root: A stays active.
+    await h.emit("tool_call", taskLine(sub));
+    expect(h.query()[0]?.root).toBe(path.resolve(a));
+    await approve(h, path.join(sub, "src", "s.ts"));
+
+    const qsub = h.query(undefined, sub)[0];
+    expect(qsub?.root).toBe(path.resolve(a));
+    expect(qsub?.result).toBe("verified");
+    expect(qsub?.paths).toEqual(["src/a.ts", "sub/src/s.ts"]);
+  });
+
+  test("query for a never-tracked root answers clean armed / off disarmed with empty paths", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(projects[0]));
+    const other = makeWorkspace();
+    const q = h.query(undefined, other)[0];
+    expect(q?.result).toBe("clean");
+    expect(q?.root).toBe(path.resolve(other));
+    expect(q?.paths).toEqual([]);
+    expect(q?.changes).toBe(0);
+    expect(q?.pinnedBy).toBeNull();
+
+    const offHarness = harness(vault, SESSION);
+    verdictExtension(offHarness.pi as never);
+    await offHarness.emit("session_start");
+    expect(offHarness.query(undefined, other)[0]?.result).toBe("off");
+  });
+
+  test("an absolute destination in another project parks the pending root and switches", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(b, ".git"), { recursive: true });
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+
+    expect(toolBlocked(await h.emit("tool_call", editCall(path.join(b, "src", "b.ts"))))).toBe(false);
+    expect(h.query()[0]?.root).toBe(path.resolve(b));
+    expect(h.query()[0]?.changes).toBe(1);
+    const qa = h.query(undefined, a)[0];
+    expect(qa?.result).toBe("pending");
+    expect(qa?.changes).toBe(1);
+
+    // Switching back by destination restores A and keeps the switching edit attributed.
+    expect(toolBlocked(await h.emit("tool_call", editCall(path.join(a, "src", "a2.ts"))))).toBe(false);
+    const back = h.query()[0];
+    expect(back?.root).toBe(path.resolve(a));
+    expect(back?.changes).toBe(2);
+    expect(back?.authors).toEqual(["test/openai"]);
+  });
+
+  test("owner rule: R -> R/pkg -> B -> shell change in R/pkg -> back resolves to R and stays pending", async () => {
+    const a = makeWorkspace();
+    const sub = path.join(a, "pkg");
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    fs.writeFileSync(path.join(sub, "src", "x.ts"), "seed\n", "utf8");
+    const other = makeWorkspace();
+    const h = harness(a, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", taskLine(sub));
+    expect(h.query()[0]?.root).toBe(path.resolve(a));
+    await h.emit("tool_call", taskLine(other));
+    fs.writeFileSync(path.join(sub, "src", "x.ts"), "shell-changed-longer\n", "utf8");
+
+    await h.emit("tool_call", taskLine(sub));
+    expect(h.query()[0]?.root).toBe(path.resolve(a));
+    const qa = h.query(undefined, a)[0];
+    expect(qa?.result).toBe("pending");
+    expect(qa?.authors).toContain("unknown");
+    const qsub = h.query(undefined, sub)[0];
+    expect(qsub?.root).toBe(path.resolve(a));
+    expect(qsub?.result).toBe("pending");
+  });
+
+  test("owner rule: disk change in a parked outer root survives declaring its inner folder (blocking 1)", async () => {
+    const a = makeWorkspace();
+    const sub = path.join(a, "pkg");
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    fs.writeFileSync(path.join(sub, "src", "x.ts"), "seed\n", "utf8");
+    const other = makeWorkspace();
+    const h = harness(a, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", taskLine(other));
+    fs.writeFileSync(path.join(sub, "src", "x.ts"), "shell-changed-longer\n", "utf8");
+
+    await h.emit("tool_call", taskLine(sub));
+    expect(h.query()[0]?.root).toBe(path.resolve(a));
+    const qa = h.query(undefined, a)[0];
+    expect(qa?.result).toBe("pending");
+    expect(qa?.authors).toContain("unknown");
+  });
+
+  test("owner rule: late write under a parked outer root lands in that root", async () => {
+    const a = makeWorkspace();
+    const sub = path.join(a, "pkg");
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    const other = makeWorkspace();
+    const h = harness(a, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    const spawn = await h.verifierSpawnManual();
+    await h.emit("tool_call", taskLine(other));
+
+    const lateFile = path.join(sub, "src", "late.ts");
+    h.pi.events.emit("task:subagent:lifecycle", {
+      id: "late-sub",
+      parentToolCallId: spawn.toolCallId,
+      agent: "worker",
+      status: "started",
+    });
+    h.pi.events.emit("task:subagent:event", {
+      id: "late-sub",
+      event: {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "test",
+          model: "openai",
+          content: [{ type: "toolCall", id: "w1", name: "write", arguments: { path: lateFile, content: "late\n" } }],
+        },
+      },
+    });
+    fs.mkdirSync(path.dirname(lateFile), { recursive: true });
+    fs.writeFileSync(lateFile, "late\n", "utf8");
+    h.pi.events.emit("task:subagent:event", {
+      id: "late-sub",
+      event: { type: "tool_execution_end", toolName: "write", toolCallId: "w1", isError: false },
+    });
+    h.pi.events.emit("task:subagent:lifecycle", { id: "late-sub", status: "completed" });
+
+    const qsub = h.query(undefined, sub)[0];
+    expect(qsub?.root).toBe(path.resolve(a));
+    expect(qsub?.result).toBe("pending");
+    expect(qsub?.changes).toBe(1);
+    expect(h.query()[0]?.result).toBe("clean");
+  });
+
+  test("case 2: after once disarm, a write in an ignored folder drops the parked owner approval", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "dist", "app.js")));
+    await h.emit("tool_call", verifierSpawn);
+    await h.emit("tool_call", taskLine(b));
+    await approve(h, path.join(b, "src", "b.ts"));
+    expect(h.query(undefined, a)[0]?.result).toBe("verified");
+
+    await h.emit("tool_call", editCall(path.join(a, "dist", "app.js")));
+    expect(h.query(undefined, a)[0]?.result).toBe("off");
+    expect(h.query(undefined, b)[0]?.result).toBe("verified");
+  });
+
+  test("case 4: late write in a parked root preserves the pre-call unattributed record", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    fs.writeFileSync(path.join(a, "src", "x.ts"), "seed\n", "utf8");
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    fs.writeFileSync(path.join(a, "src", "x.ts"), "shell-changed-longer\n", "utf8");
+    const spawn = await h.verifierSpawnManual();
+    await h.emit("tool_call", taskLine(b));
+
+    const lateFile = path.join(a, "src", "x.ts");
+    h.pi.events.emit("task:subagent:lifecycle", {
+      id: "late-case4",
+      parentToolCallId: spawn.toolCallId,
+      agent: "worker",
+      status: "started",
+    });
+    h.pi.events.emit("task:subagent:event", {
+      id: "late-case4",
+      event: {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "test",
+          model: "openai",
+          content: [{ type: "toolCall", id: "w1", name: "write", arguments: { path: lateFile, content: "late\n" } }],
+        },
+      },
+    });
+    fs.writeFileSync(lateFile, "late\n", "utf8");
+    h.pi.events.emit("task:subagent:event", {
+      id: "late-case4",
+      event: { type: "tool_execution_end", toolName: "write", toolCallId: "w1", isError: false },
+    });
+    h.pi.events.emit("task:subagent:lifecycle", { id: "late-case4", status: "completed" });
+
+    const qa = h.query(undefined, a)[0];
+    expect(qa?.authors).toContain("unknown");
+    expect(qa?.result).not.toBe("verified");
+  });
+
+  test("case D: a terminal parked root does not release the stop while another is revisable", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, c, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    fs.writeFileSync(path.join(a, "src", "shell.ts"), "shell\n", "utf8");
+    await h.emit("tool_call", verifierSpawn);
+    await h.emit("tool_call", taskLine(c));
+    await h.emit("tool_call", editCall(path.join(c, "src", "c.ts")));
+    await h.emit("tool_call", taskLine(b));
+
+    const blocked = stopResult(await h.emit("session_stop"));
+    expect(blocked).toContain(path.resolve(a));
+    expect(blocked).toContain(path.resolve(c));
+  });
+
+  test("case E: a vanished parked root settles unverified citing the missing folder", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    await h.emit("tool_call", taskLine(b));
+    fs.rmSync(a, { recursive: true, force: true });
+
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    await h.command("status");
+    const notice = h.notices[h.notices.length - 1];
+    expect(notice).toContain(path.resolve(a));
+    expect(notice).toContain("missing");
+  });
+
+  test("case E: a vanished active root settles unverified instead of asking for a review", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    fs.rmSync(a, { recursive: true, force: true });
+
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    await h.command("status");
+    const notice = h.notices[h.notices.length - 1];
+    expect(notice).toContain(path.resolve(a));
+    expect(notice).toContain("missing");
+  });
+
+  test("case F: returning with different drive-letter case keeps the original spelling and receipt", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    await h.emit("tool_call", verifierSpawn);
+    const revisionA = h.query()[0]?.revision;
+    await h.emit("tool_call", taskLine(b));
+
+    const lowerA = a.replace(/^([A-Z]):/, (_m, letter: string) => `${letter.toLowerCase()}:`);
+    await h.emit("tool_call", taskLine(lowerA));
+    expect(h.query()[0]?.root).toBe(path.resolve(a));
+    expect(h.query()[0]?.revision).toBe(revisionA);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(h.query()[0]?.result).toBe("verified");
+  });
+
+  test("blocking 2: daughter tracked first, folder deleted, mother stop must not approve silently", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const a = projects[0];
+    const sub = path.join(a, "pkg");
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    fs.writeFileSync(path.join(sub, "src", "seed.ts"), "seed\n", "utf8");
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+    await h.emit("tool_call", taskLine(sub));
+    await h.emit("tool_call", taskLine(a));
+    fs.rmSync(sub, { recursive: true, force: true });
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    await h.emit("tool_call", verifierSpawn);
+
+    // Missing-only pending settles unverified citing the folder: never a silent
+    // approval of the combined work, and the once stays armed.
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    await h.command("status");
+    const notice = h.notices[h.notices.length - 1];
+    expect(notice).toContain("missing");
+    expect(notice).toContain(path.resolve(sub));
+    expect(h.query()[0]?.mode).toBe("once");
+    expect(h.query(undefined, sub)[0]?.result).not.toBe("verified");
+  });
+
+  test("non-blocking: approval given by the outer root survives declaring its inner folder", async () => {
+    const a = makeWorkspace();
+    const sub = path.join(a, "pkg");
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    const h = harness(a, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await approve(h, path.join(sub, "src", "s.ts"));
+
+    await h.emit("tool_call", taskLine(sub));
+    expect(h.query()[0]?.root).toBe(path.resolve(a));
+    expect(h.query()[0]?.result).toBe("verified");
+    expect(h.query()[0]?.paths).toEqual(["pkg/src/s.ts"]);
+  });
+
+  test("non-blocking: an approved parked root removed from disk exits tracking silently", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [w, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(w));
+    await approve(h, path.join(w, "src", "w.ts"));
+    await h.emit("tool_call", taskLine(b));
+    fs.rmSync(w, { recursive: true, force: true });
+    await approve(h, path.join(b, "src", "b.ts"));
+
+    const qw = h.query(undefined, w)[0];
+    expect(qw?.result).toBe("clean");
+    expect(qw?.changes).toBe(0);
+    expect(h.health()[0]?.roots).toEqual([{ root: path.resolve(b), state: "active" }]);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    await h.command("status");
+    expect(h.notices[h.notices.length - 1]).not.toContain("missing");
+  });
+
+  test("non-blocking: a vanished active root settles citing the revisable parked pending too", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    await h.emit("tool_call", taskLine(b));
+    await h.emit("tool_call", editCall(path.join(b, "src", "b.ts")));
+    fs.rmSync(b, { recursive: true, force: true });
+
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    await h.command("status");
+    const notice = h.notices[h.notices.length - 1];
+    const outcomeLine = notice.split("\n").find((line) => line.startsWith("outcome:"));
+    expect(outcomeLine).toContain(path.resolve(b));
+    expect(outcomeLine).toContain(path.resolve(a));
+  });
+
+  test("approved daughter deleted after the mother is tracked settles missing, never a silent exit", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const a = projects[0];
+    const sub = path.join(a, "pkg");
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(sub));
+    await approve(h, path.join(sub, "src", "s.ts"));
+    await h.emit("tool_call", taskLine(a));
+    fs.rmSync(sub, { recursive: true, force: true });
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    await h.emit("tool_call", verifierSpawn);
+
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    await h.command("status");
+    const outcomeLine = h.notices[h.notices.length - 1].split("\n").find((line) => line.startsWith("outcome:"));
+    expect(outcomeLine).toContain("missing");
+    expect(outcomeLine).toContain(path.resolve(sub));
+  });
+
+  test("etapa 8: a clean default root narrows to a declared subproject and is abandoned", async () => {
+    const launch = makeWorkspace();
+    const sub = path.join(launch, "proj-sub");
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    const h = harness(launch, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    expect(h.query()[0]?.root).toBe(path.resolve(launch));
+    expect(h.query()[0]?.pinnedBy).toBeNull();
+
+    await h.emit("tool_call", taskLine(sub));
+    const q = h.query()[0];
+    expect(q?.root).toBe(path.resolve(sub));
+    expect(q?.pinnedBy).toBe("delegation");
+    expect(h.health()[0]?.roots).toEqual([{ root: path.resolve(sub), state: "active" }]);
+  });
+
+  test("etapa 8: a clean default root narrows by absolute destination", async () => {
+    const launch = makeWorkspace();
+    const sub = path.join(launch, "proj-sub");
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    const h = harness(launch, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    expect(toolBlocked(await h.emit("tool_call", editCall(path.join(sub, "src", "x.ts"))))).toBe(false);
+    const q = h.query()[0];
+    expect(q?.root).toBe(path.resolve(sub));
+    expect(q?.changes).toBe(1);
+  });
+
+  test("etapa 8: a default root with changes recorded is not abandoned by an inner declaration", async () => {
+    const launch = makeWorkspace();
+    const sub = path.join(launch, "proj-sub");
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    const h = harness(launch, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", editCall("src/a.ts"));
+
+    await h.emit("tool_call", taskLine(sub));
+    const q = h.query()[0];
+    expect(q?.root).toBe(path.resolve(launch));
+    expect(q?.changes).toBe(1);
+  });
+
+  test("abandon: shell change in a clean default root keeps it on an inner declaration (case A)", async () => {
+    const launch = makeWorkspace();
+    fs.writeFileSync(path.join(launch, "src", "x.ts"), "seed\n", "utf8");
+    const sub = path.join(launch, "proj-sub");
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    const h = harness(launch, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    fs.writeFileSync(path.join(launch, "src", "x.ts"), "shell-changed-longer\n", "utf8");
+
+    await h.emit("tool_call", taskLine(sub));
+    const q = h.query()[0];
+    expect(q?.root).toBe(path.resolve(launch));
+    expect(q?.result).toBe("pending");
+    expect(q?.authors).toContain("unknown");
+  });
+
+  test("abandon: shell change inside the destination subfolder itself keeps the default root (case A)", async () => {
+    const launch = makeWorkspace();
+    const sub = path.join(launch, "proj-sub");
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    fs.writeFileSync(path.join(sub, "src", "x.ts"), "seed\n", "utf8");
+    const h = harness(launch, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    fs.writeFileSync(path.join(sub, "src", "x.ts"), "shell-changed-longer\n", "utf8");
+
+    await h.emit("tool_call", taskLine(sub));
+    const q = h.query()[0];
+    expect(q?.root).toBe(path.resolve(launch));
+    expect(q?.result).toBe("pending");
+    expect(q?.authors).toContain("unknown");
+  });
+
+  test("abandon: shell change in the default root parks it when switching outside (case B)", async () => {
+    const launch = makeWorkspace();
+    fs.writeFileSync(path.join(launch, "src", "x.ts"), "seed\n", "utf8");
+    const other = makeWorkspace();
+    const h = harness(launch, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    fs.writeFileSync(path.join(launch, "src", "x.ts"), "shell-changed-longer\n", "utf8");
+
+    await h.emit("tool_call", taskLine(other));
+    expect(h.health()[0]?.roots).toContainEqual({ root: path.resolve(launch), state: "parked" });
+    const q = h.query(undefined, launch)[0];
+    expect(q?.result).toBe("pending");
+    expect(q?.authors).toContain("unknown");
+  });
+
+  test("abandon: a clean default root is parked, not abandoned, when the target is outside it", async () => {
+    const launch = makeWorkspace();
+    const other = makeWorkspace();
+    const h = harness(launch, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", taskLine(other));
+    expect(h.health()[0]?.roots).toContainEqual({ root: path.resolve(launch), state: "parked" });
+    expect(h.query()[0]?.root).toBe(path.resolve(other));
+  });
+
+  test("abandon: a parked clean default is swept before any abandonment inside it", async () => {
+    const launch = makeWorkspace();
+    fs.writeFileSync(path.join(launch, "src", "x.ts"), "seed\n", "utf8");
+    const sub = path.join(launch, "proj-sub");
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    const other = makeWorkspace();
+    const h = harness(launch, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    await h.emit("tool_call", taskLine(other));
+    // The parked default was clean in memory; the shell change landed after parking.
+    fs.writeFileSync(path.join(launch, "src", "x.ts"), "shell-changed-longer\n", "utf8");
+
+    await h.emit("tool_call", taskLine(sub));
+    const q = h.query()[0];
+    expect(q?.root).toBe(path.resolve(launch));
+    expect(q?.result).toBe("pending");
+    expect(q?.authors).toContain("unknown");
+  });
+
+  test("swap restore: declaring D/pkg from B keeps B parked and pending (collectParkedCycle finally bug)", async () => {
+    const d = makeWorkspace();
+    const sub = path.join(d, "pkg");
+    fs.mkdirSync(path.join(sub, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sub, "src"), { recursive: true });
+    const b = makeWorkspace();
+    const h = harness(d, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+    await h.emit("tool_call", taskLine(b));
+    await h.emit("tool_call", editCall(path.join(b, "src", "b.ts")));
+
+    await h.emit("tool_call", taskLine(sub));
+    expect(h.health()[0]?.roots).toContainEqual({ root: path.resolve(b), state: "parked" });
+    const qb = h.query(undefined, b)[0];
+    expect(qb?.result).toBe("pending");
+    expect(qb?.changes).toBe(1);
+
+    await h.emit("tool_call", editCall(path.join(sub, "src", "y.ts")));
+    await h.emit("tool_call", verifierSpawn);
+    const blocked = stopResult(await h.emit("session_stop"));
+    expect(blocked).toContain(path.resolve(b));
+  });
+
+  test("single-root session armed by folder behaves as before, with pinnedBy operator", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command(`once ${cwd}`);
+    await h.emit("tool_call", editCall("src/a.ts"));
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+
+    const q = h.query()[0];
+    expect(q?.result).toBe("verified");
+    expect(q?.pinnedBy).toBe("operator");
+    expect(q?.paths).toEqual(["src/a.ts"]);
+    expect(h.health()[0]?.roots).toEqual([{ root: path.resolve(cwd), state: "active" }]);
   });
 });

@@ -10,6 +10,7 @@ import {
   extractMutationPaths,
   isDeviceTarget,
   isReceiptPath,
+  isTransientArtifact,
   mentionsVerifier,
   modelFamilies,
   relativeTo,
@@ -347,6 +348,54 @@ describe("escapedPaths", () => {
     const before = scan({});
     const after = scan({ ".omp/verdict/current.json": 1, ".omp/verdict/receipt.json": 1 });
     expect(escapedPaths(before, after)).toEqual([]);
+  });
+
+  test("escapedPaths reports the raw diff; transient filtering is the scan call site's job", () => {
+    const before = scan({ "src/a.ts": 1 });
+    const after = scan({
+      "src/a.ts": 2,
+      "run.log": 1,
+      "logs/build.log.2": 1,
+      "test-results/out.txt": 1,
+      "test-results/config.ts": 1,
+      "playwright-report/index.html": 1,
+      "tests/fixtures/sample.log": 1,
+      "src/__snapshots__/a.snap": 1,
+    });
+    expect(escapedPaths(before, after)).toEqual([
+      "logs/build.log.2",
+      "playwright-report/index.html",
+      "run.log",
+      "src/__snapshots__/a.snap",
+      "src/a.ts",
+      "test-results/config.ts",
+      "test-results/out.txt",
+      "tests/fixtures/sample.log",
+    ]);
+    // Stamp comparison is where transient churn is ignored — unless the path is kept
+    // (explicitly written/approved), in which case its drift counts again. A bare
+    // root-level `.log` has no artifact signal and is never ignored.
+    expect(stampChanged(scan({ "logs/run.log": 1 }), scan({ "logs/run.log": 2 }))).toBe(false);
+    expect(stampChanged(scan({ "logs/run.log": 1 }), scan({ "logs/run.log": 2 }), new Set(["logs/run.log"]))).toBe(true);
+    expect(stampChanged(scan({ "run.log": 1 }), scan({ "run.log": 2 }))).toBe(true);
+    expect(stampChanged(scan({ "test-results/config.ts": 1 }), scan({ "test-results/config.ts": 2 }))).toBe(true);
+  });
+});
+
+describe("isTransientArtifact", () => {
+  test("names log and report churn, never sources, fixtures or snapshots", () => {
+    expect(isTransientArtifact("run.log")).toBe(false);
+    expect(isTransientArtifact("debug.log")).toBe(false);
+    expect(isTransientArtifact("logs/run.log")).toBe(true);
+    expect(isTransientArtifact("logs/app.log.12")).toBe(true);
+    expect(isTransientArtifact("app.log.3")).toBe(true);
+    expect(isTransientArtifact("test-results/run.json")).toBe(true);
+    expect(isTransientArtifact("src/a.ts")).toBe(false);
+    expect(isTransientArtifact("src/catalog.ts")).toBe(false);
+    expect(isTransientArtifact("test-results/config.ts")).toBe(false);
+    expect(isTransientArtifact("playwright-report/index.html")).toBe(true);
+    expect(isTransientArtifact("tests/fixtures/run.log")).toBe(false);
+    expect(isTransientArtifact("src/__snapshots__/run.log")).toBe(false);
   });
 });
 
