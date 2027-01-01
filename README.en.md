@@ -94,7 +94,8 @@ Loose paths in prompt or task text never fix a root. Reading and vault notes wor
 - **Quality depends on the verifier.** A `pass` given without running anything still passes; the checks are recorded for you to audit.
 - **Generated folders are not scanned.** A shell-only change in `dist`, `build` or `node_modules` goes undetected.
 - **Transient artifacts are not scanned** (`logs/`, `test-results/`, `playwright-report/`, rotated logs). Source files, fixtures and git-tracked files are never ignored.
-- **An unattributed change never approves:** one normal review is asked once and the turn settles as `unverified`, without insisting. **It does not authorize publishing.**
+- **Git-ignored output is not scanned** (build `bin/`/`obj/`, created or removed by `clean` — one batched `git check-ignore` lookup). Tracked or staged (forced included) files and HEAD/index deletions always count.
+- **An unattributed change never approves the whole revision:** one normal review is asked once and the turn settles as `unverified`, without insisting. With an authentic independent pass on the current revision, the query carries `partialPaths` with only the fully attributed paths — the rest **does not authorize publishing** and nothing becomes `verified`. With an authentic verifier `fail` on the current revision, the query carries `technicalFailure: true` — mixed authorship included — so the partner blocks on the failure, not on the authorship; with no review, the field stays absent.
 - **Resuming a session restarts the baseline.** Finish the verification in the same session.
 
 The [technical reference](docs/REFERENCIA.md), in Portuguese, covers the receipt format, the query between extensions, the authorship rules, the full list of limits and the measurements.

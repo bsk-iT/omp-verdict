@@ -3241,6 +3241,126 @@ describe("verdict:query protocol", () => {
     expect(only(h.query()).result).toBe("unverified");
   });
 
+  test("git-ignored bin/obj build output (690 files) never enters the revision nor drops a remembered approval", async () => {
+    const cwd = makeWorkspace();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+    expect(git("init", "-q").status).toBe(0);
+    fs.writeFileSync(path.join(cwd, ".gitignore"), "bin/*\nobj/\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "sub", "out"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "sub", ".gitignore"), "out/\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "bin"), { recursive: true });
+    fs.mkdirSync(path.join(cwd, "obj"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "bin", "pre.bin"), "pre\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "obj", "pre.bin"), "pre\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "sub", "out", "pre.bin"), "pre\n", "utf8");
+
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    // Build churn at the reported scale: 690 new outputs across bin/obj, plus
+    // drift on outputs that already existed at the base scan (incl. a nested
+    // .gitignore rule in sub/).
+    for (let i = 0; i < 690; i += 1) {
+      const dir = i % 2 === 0 ? "bin" : "obj";
+      fs.writeFileSync(path.join(cwd, dir, `gen-${String(i).padStart(4, "0")}.bin`), "out\n", "utf8");
+    }
+    fs.appendFileSync(path.join(cwd, "bin", "pre.bin"), "drift\n", "utf8");
+    fs.appendFileSync(path.join(cwd, "obj", "pre.bin"), "drift\n", "utf8");
+    fs.appendFileSync(path.join(cwd, "sub", "out", "pre.bin"), "drift\n", "utf8");
+
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    let q = only(h.query());
+    expect(q.result).toBe("verified");
+    expect(q.paths).toEqual(["src/a.ts"]);
+
+    // More ignored churn after approval must not drop the remembered approval.
+    fs.writeFileSync(path.join(cwd, "bin", "more.bin"), "more\n", "utf8");
+    fs.appendFileSync(path.join(cwd, "obj", "pre.bin"), "more\n", "utf8");
+    q = only(h.query());
+    expect(q.result).toBe("verified");
+    expect(q.paths).toEqual(["src/a.ts"]);
+  });
+
+  test("git-ignored paths still count when tracked, staged-forced, excepted, explicit, or deleted", async () => {
+    const cwd = makeWorkspace();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+    expect(git("init", "-q").status).toBe(0);
+    fs.writeFileSync(path.join(cwd, ".gitignore"), "bin/*\n!bin/keep.txt\n*.dll\nobj/\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "bin"), { recursive: true });
+    fs.mkdirSync(path.join(cwd, "obj"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "bin", "tracked.dll"), "tracked\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "generator-baseline.sha256"), "base\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "obsolete.txt"), "gone\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "obj", "staged-forced.txt"), "staged\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "bin", "ignored.dll"), "pre\n", "utf8");
+    expect(git("add", "-f", "bin/tracked.dll", "generator-baseline.sha256", "obsolete.txt", "obj/staged-forced.txt").status).toBe(0);
+
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    // Shell drift: tracked and staged-forced files count even under ignore rules.
+    fs.appendFileSync(path.join(cwd, "bin", "tracked.dll"), "drift\n", "utf8");
+    fs.appendFileSync(path.join(cwd, "generator-baseline.sha256"), "drift\n", "utf8");
+    fs.appendFileSync(path.join(cwd, "obj", "staged-forced.txt"), "drift\n", "utf8");
+    fs.appendFileSync(path.join(cwd, "bin", "ignored.dll"), "drift\n", "utf8");
+    // Untracked ignored output does not count; the negated exception does.
+    fs.writeFileSync(path.join(cwd, "bin", "out.dll"), "out\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "bin", "keep.txt"), "keep\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+    fs.rmSync(path.join(cwd, "obsolete.txt"));
+    // An explicit tool write into an ignored path is authored work, never filtered.
+    await h.emit("tool_call", { toolName: "write", input: { path: "bin/explicit.txt", content: "explicit\n" } });
+
+    await h.emit("tool_call", verifierSpawn);
+    const state = currentState(cwd);
+    const paths = state.paths as string[];
+    expect(paths).toContain("bin/tracked.dll");
+    expect(paths).toContain("generator-baseline.sha256");
+    expect(paths).toContain("obj/staged-forced.txt");
+    expect(paths).toContain("bin/keep.txt");
+    expect(paths).toContain("src/manual.ts");
+    expect(paths).toContain("obsolete.txt");
+    expect(paths).toContain("bin/explicit.txt");
+    expect(paths).not.toContain("bin/out.dll");
+    expect(paths).not.toContain("bin/ignored.dll");
+    const authors = state.authors as { path: string; model: string | null }[];
+    expect(authors).toContainEqual({ path: "bin/explicit.txt", model: "test/openai" });
+    expect(authors).toContainEqual({ path: "bin/tracked.dll", model: null });
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query()).result).toBe("unverified");
+  });
+
+  test("a git failure while classifying ignored output filters nothing", async () => {
+    const cwd = makeWorkspace();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+    expect(git("init", "-q").status).toBe(0);
+    fs.writeFileSync(path.join(cwd, ".gitignore"), "bin/\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "bin", "pre.bin"), "pre\n", "utf8");
+
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    // Corrupt the repository after arming: git answers fatal, so every bin
+    // change must stay in the revision instead of being silently filtered.
+    fs.rmSync(path.join(cwd, ".git"), { recursive: true, force: true });
+    fs.writeFileSync(path.join(cwd, ".git"), "garbage\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "bin", "out.bin"), "out\n", "utf8");
+    fs.appendFileSync(path.join(cwd, "bin", "pre.bin"), "drift\n", "utf8");
+
+    await h.emit("tool_call", verifierSpawn);
+    const paths = currentState(cwd).paths as string[];
+    expect(paths).toContain("bin/out.bin");
+    expect(paths).toContain("bin/pre.bin");
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query()).result).toBe("unverified");
+  });
+
   test("query reads pending before the one review is asked, and asking settles the same revision without a second ask", async () => {
     const cwd = makeWorkspace();
     const h = harness(cwd);
@@ -3284,6 +3404,687 @@ describe("verdict:query protocol", () => {
     expect(authors).toContainEqual({ path: "logs/audit.log", model: "test/openai" });
     expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
     expect(only(h.query()).result).toBe("unverified");
+  });
+
+  test("partialPaths exposes only fully attributed paths after an independent pass; global stays unverified", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    await h.emit("tool_call", { toolName: "write", input: { path: "src/mixed.ts", content: "mine\n" } });
+    // Shell drift on the explicitly written file: same path, mixed authorship.
+    fs.appendFileSync(path.join(cwd, "src", "mixed.ts"), "drift\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+
+    const q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.paths).toEqual([]);
+    expect(q.partialPaths).toEqual(["src/a.ts"]);
+    expect(q.revision).toBe(currentRevision(cwd));
+    expect(q.independent).toBe(true);
+  });
+
+  test("partialPaths is absent without a receipt, pending first and unverified after the review ask", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+
+    let q = only(h.query());
+    expect(q.result).toBe("pending");
+    expect(q.partialPaths).toBeUndefined();
+    expect(stopResult(await h.emit("session_stop"))).toContain("one normal review");
+    q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.paths).toEqual([]);
+    expect(q.partialPaths).toBeUndefined();
+  });
+
+  test("partialPaths is absent when drift after the pass makes the receipt stale", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+    await h.emit("tool_call", verifierSpawn);
+    expect(only(h.query()).partialPaths).toEqual(["src/a.ts"]);
+
+    fs.appendFileSync(path.join(cwd, "src", "a.ts"), "drift\n", "utf8");
+    const q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.paths).toEqual([]);
+    expect(q.partialPaths).toBeUndefined();
+  });
+
+  test("partialPaths is absent when the verifier family conflicts with an attributed author", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    h.setFamilyModel(() => "same-family");
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+
+    const q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.paths).toEqual([]);
+    expect(q.partialPaths).toBeUndefined();
+  });
+
+  test("partialPaths is absent while jobs run and is recomputed once they clear", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+    await h.emit("tool_call", verifierSpawn);
+
+    h.setRunningJobs([{ id: "job-1" }]);
+    let q = only(h.query());
+    expect(q.result).toBe("pending");
+    expect(q.partialPaths).toBeUndefined();
+
+    h.setRunningJobs([]);
+    q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.partialPaths).toEqual(["src/a.ts"]);
+  });
+
+  test("partialPaths is absent on the refused main-fallback route for unattributed changes", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    await h.emit("tool_call", { toolName: "bash", input: { command: "formatter" } });
+    fs.writeFileSync(path.join(cwd, "src", "fmt.ts"), "formatted\n", "utf8");
+    await h.emit("tool_call", editCall("src/a.ts"));
+    const spawn = await h.verifierSpawnManual();
+    h.deliverProviderFailure(spawn, usageLimitMessage);
+    expect(toolBlocked(await mainWriteReceipt(h, cwd))).toBe(true);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+
+    const q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.reviewer).toBeNull();
+    expect(q.partialPaths).toBeUndefined();
+  });
+
+  test("partialPaths survives a root swap: a parked root still answers its slice by query", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(b, ".git"), { recursive: true });
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    const taskLine = (rootDir: string) => ({
+      toolName: "task",
+      input: { tasks: [{ agent: "worker", task: `Project root: ${rootDir}\nedit` }] },
+    });
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    fs.writeFileSync(path.join(a, "src", "manual.ts"), "manual\n", "utf8");
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query(undefined, a)).partialPaths).toEqual(["src/a.ts"]);
+
+    await h.emit("tool_call", taskLine(b));
+    const qa = only(h.query(undefined, a));
+    expect(qa.root).toBe(path.resolve(a));
+    expect(qa.result).toBe("unverified");
+    expect(qa.paths).toEqual([]);
+    expect(qa.partialPaths).toEqual(["src/a.ts"]);
+    expect(h.query()[0]?.root).toBe(path.resolve(b));
+  });
+
+  test("technicalFailure marks an authentic fail with mixed authorship; no review is not a fail", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+
+    let q = only(h.query());
+    expect(q.result).toBe("pending");
+    expect(q.technicalFailure).toBeUndefined();
+
+    const spawn = await h.verifierSpawnManual();
+    h.deliverReceipt(spawn, "fail", spawn.revision);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+
+    q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.paths).toEqual([]);
+    expect(q.partialPaths).toBeUndefined();
+    expect(q.technicalFailure).toBe(true);
+    expect(q.revision).toBe(currentRevision(cwd));
+  });
+
+  test("technicalFailure marks a fail over only unattributed changes", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+    const spawn = await h.verifierSpawnManual();
+    h.deliverReceipt(spawn, "fail", spawn.revision);
+
+    const q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.partialPaths).toBeUndefined();
+    expect(q.technicalFailure).toBe(true);
+  });
+
+  test("technicalFailure rides a pending attributed fail and clears after correction and a new pass", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    const first = await h.verifierSpawnManual();
+    h.deliverReceipt(first, "fail", first.revision);
+
+    let q = only(h.query());
+    expect(q.result).toBe("pending");
+    expect(q.technicalFailure).toBe(true);
+
+    // The correction itself invalidates the old receipt: no failure carries over.
+    await h.emit("tool_call", editCall("src/a.ts"));
+    q = only(h.query());
+    expect(q.result).toBe("pending");
+    expect(q.technicalFailure).toBeUndefined();
+
+    const second = await h.verifierSpawnManual();
+    h.deliverReceipt(second, "pass", second.revision);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+
+    q = only(h.query());
+    expect(q.result).toBe("verified");
+    expect(q.paths).toEqual(["src/a.ts"]);
+    expect(q.technicalFailure).toBeUndefined();
+  });
+
+  test("technicalFailure is absent when drift after the fail makes the receipt stale", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    const spawn = await h.verifierSpawnManual();
+    h.deliverReceipt(spawn, "fail", spawn.revision);
+    expect(only(h.query()).technicalFailure).toBe(true);
+
+    fs.appendFileSync(path.join(cwd, "src", "a.ts"), "drift\n", "utf8");
+    const q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.partialPaths).toBeUndefined();
+    expect(q.technicalFailure).toBeUndefined();
+  });
+
+  test("technicalFailure ignores a disk-only fail receipt and a fail bound to another revision", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    // A receipt written straight to disk was never observed on a verifier write.
+    const dir = sessionDir(cwd, SESSION);
+    fs.writeFileSync(
+      path.join(dir, "receipt.json"),
+      `${JSON.stringify({ revision: currentRevision(cwd), verdict: "fail", checks: ["bun test: 1 fail"] })}\n`,
+      "utf8",
+    );
+    let q = only(h.query());
+    expect(q.result).toBe("pending");
+    expect(q.technicalFailure).toBeUndefined();
+
+    const spawn = await h.verifierSpawnManual();
+    h.deliverReceipt(spawn, "fail", "stale-revision");
+    q = only(h.query());
+    expect(q.result).toBe("pending");
+    expect(q.technicalFailure).toBeUndefined();
+  });
+
+  test("technicalFailure marks an accepted main-fallback fail", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    await h.subagentWrite("worker", "src/worker.ts", "other", "gpt-worker");
+    const spawn = await h.verifierSpawnManual();
+    h.deliverProviderFailure(spawn, usageLimitMessage);
+
+    const content = `${JSON.stringify(
+      { revision: currentRevision(cwd), verdict: "fail", checks: ["bun test: 1 fail"] },
+      null,
+      2,
+    )}\n`;
+    expect(toolBlocked(await h.emit("tool_call", { toolName: "write", input: { path: receiptPathFor(cwd), content } }))).toBe(false);
+
+    const q = only(h.query());
+    expect(q.reviewer).toBe("main");
+    expect(q.result).toBe("pending");
+    expect(q.technicalFailure).toBe(true);
+  });
+
+  test("technicalFailure stays attached while jobs run: a veto, not a permission", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    const spawn = await h.verifierSpawnManual();
+    h.deliverReceipt(spawn, "fail", spawn.revision);
+
+    h.setRunningJobs([{ id: "job-1" }]);
+    let q = only(h.query());
+    expect(q.result).toBe("pending");
+    expect(q.technicalFailure).toBe(true);
+
+    h.setRunningJobs([]);
+    q = only(h.query());
+    expect(q.result).toBe("pending");
+    expect(q.technicalFailure).toBe(true);
+  });
+
+  test("technicalFailure survives a new verifier attempt until a pass replaces it", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    const first = await h.verifierSpawnManual();
+    h.deliverReceipt(first, "fail", first.revision);
+    expect(only(h.query()).technicalFailure).toBe(true);
+
+    // The respawn clears the receipt fields, but the observed fail stays a veto
+    // for this revision while the new attempt is still running.
+    const second = await h.verifierSpawnManual();
+    let q = only(h.query());
+    expect(q.result).toBe("pending");
+    expect(q.technicalFailure).toBe(true);
+
+    h.deliverReceipt(second, "pass", second.revision);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    q = only(h.query());
+    expect(q.result).toBe("verified");
+    expect(q.technicalFailure).toBeUndefined();
+  });
+
+  test("an invalid pass never clears a prior authentic fail veto", async () => {
+    for (const variant of ["no-checks", "stale-revision", "same-family"] as const) {
+      const cwd = makeWorkspace();
+      const h = harness(cwd);
+      verdictExtension(h.pi as never);
+      await h.command("once");
+
+      await h.emit("tool_call", editCall("src/a.ts"));
+      const first = await h.verifierSpawnManual();
+      h.deliverReceipt(first, "fail", first.revision);
+      expect(only(h.query()).technicalFailure).toBe(true);
+
+      if (variant === "same-family") h.setFamilyModel(() => "same-family");
+      const revision = currentRevision(cwd);
+      h.setVerifierContent(
+        variant === "no-checks"
+          ? `${JSON.stringify({ revision, verdict: "pass", checks: [] })}\n`
+          : variant === "stale-revision"
+            ? `${JSON.stringify({ revision: "deadbeefdeadbeef", verdict: "pass", checks: ["bun test: 1 pass"] })}\n`
+            : `${JSON.stringify({ revision, verdict: "pass", checks: ["bun test: 1 pass"] })}\n`,
+      );
+      await h.emit("tool_call", verifierSpawn);
+      h.setVerifierContent(undefined);
+
+      const q = only(h.query());
+      expect(q.result).toBe("pending");
+      expect(q.paths).toEqual([]);
+      expect(q.technicalFailure).toBe(true);
+    }
+  });
+
+  test("technicalFailure is recorded at capture: an immediate respawn without any query keeps the veto, a valid mixed pass clears it", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+    const first = await h.verifierSpawnManual();
+    h.deliverReceipt(first, "fail", first.revision);
+
+    // No query between the fail and the respawn: the veto was already recorded.
+    const second = await h.verifierSpawnManual();
+    let q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.technicalFailure).toBe(true);
+
+    h.deliverReceipt(second, "pass", second.revision);
+    q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.partialPaths).toEqual(["src/a.ts"]);
+    expect(q.technicalFailure).toBeUndefined();
+  });
+
+  test("technicalFailure survives a root swap: a parked root still answers its fail by query", async () => {
+    const { vault, projects } = makeVaultWithProjects();
+    const [a, b] = projects;
+    fs.mkdirSync(path.join(a, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(b, ".git"), { recursive: true });
+    const h = harness(vault, SESSION);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+    const taskLine = (rootDir: string) => ({
+      toolName: "task",
+      input: { tasks: [{ agent: "worker", task: `Project root: ${rootDir}\nedit` }] },
+    });
+    await h.emit("tool_call", taskLine(a));
+    await h.emit("tool_call", editCall(path.join(a, "src", "a.ts")));
+    fs.writeFileSync(path.join(a, "src", "manual.ts"), "manual\n", "utf8");
+    const spawn = await h.verifierSpawnManual();
+    h.deliverReceipt(spawn, "fail", spawn.revision);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query(undefined, a)).technicalFailure).toBe(true);
+
+    await h.emit("tool_call", taskLine(b));
+    const qa = only(h.query(undefined, a));
+    expect(qa.root).toBe(path.resolve(a));
+    expect(qa.result).toBe("unverified");
+    expect(qa.partialPaths).toBeUndefined();
+    expect(qa.technicalFailure).toBe(true);
+    const qb = only(h.query());
+    expect(qb.root).toBe(path.resolve(b));
+    expect(qb.technicalFailure).toBeUndefined();
+  });
+
+  test("clean deleting git-ignored output never enters the revision nor drops a remembered approval", async () => {
+    const cwd = makeWorkspace();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+    expect(git("init", "-q").status).toBe(0);
+    fs.writeFileSync(path.join(cwd, ".gitignore"), "bin/*\nobj/\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "bin"), { recursive: true });
+    fs.mkdirSync(path.join(cwd, "obj"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "bin", "pre1.bin"), "pre\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "obj", "pre2.bin"), "pre\n", "utf8");
+
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    // A build clean removes pre-existing ignored output before the review.
+    fs.rmSync(path.join(cwd, "bin", "pre1.bin"));
+    fs.rmSync(path.join(cwd, "obj", "pre2.bin"));
+    fs.writeFileSync(path.join(cwd, "bin", "fresh.bin"), "out\n", "utf8");
+
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    let q = only(h.query());
+    expect(q.result).toBe("verified");
+    expect(q.paths).toEqual(["src/a.ts"]);
+
+    // Deleting more ignored output after approval keeps the remembered approval.
+    fs.writeFileSync(path.join(cwd, "bin", "later.bin"), "out\n", "utf8");
+    expect(only(h.query()).result).toBe("verified");
+    fs.rmSync(path.join(cwd, "bin", "fresh.bin"));
+    fs.rmSync(path.join(cwd, "bin", "later.bin"));
+    q = only(h.query());
+    expect(q.result).toBe("verified");
+    expect(q.paths).toEqual(["src/a.ts"]);
+  });
+
+  test("tracked deletions count even when git rm stages them under an ignore rule", async () => {
+    const cwd = makeWorkspace();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+    expect(git("init", "-q").status).toBe(0);
+    fs.writeFileSync(path.join(cwd, ".gitignore"), "bin/*\nobj/\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "bin"), { recursive: true });
+    fs.mkdirSync(path.join(cwd, "obj"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "bin", "tracked.dll"), "tracked\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "obj", "staged-new.txt"), "staged\n", "utf8");
+    fs.writeFileSync(path.join(cwd, "bin", "ignored.bin"), "ignored\n", "utf8");
+    expect(git("add", "-f", ".gitignore", "bin/tracked.dll").status).toBe(0);
+    expect(git("-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "init").status).toBe(0);
+    expect(git("add", "-f", "obj/staged-new.txt").status).toBe(0);
+
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    // git rm removes index+worktree: git now calls the path ignored, but HEAD protects it.
+    expect(git("rm", "-q", "bin/tracked.dll").status).toBe(0);
+    // Staged-new (index only) deleted from the worktree: the index protects it.
+    fs.rmSync(path.join(cwd, "obj", "staged-new.txt"));
+    // Untracked ignored output deleted by clean: filtered.
+    fs.rmSync(path.join(cwd, "bin", "ignored.bin"));
+
+    await h.emit("tool_call", verifierSpawn);
+    const paths = currentState(cwd).paths as string[];
+    expect(paths).toContain("bin/tracked.dll");
+    expect(paths).toContain("obj/staged-new.txt");
+    expect(paths).not.toContain("bin/ignored.bin");
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    const q = only(h.query());
+    expect(q.result).toBe("unverified");
+    expect(q.partialPaths).toEqual(["src/a.ts"]);
+  });
+
+  test("initially ignored file staged-forced without a stamp change counts on later drift and deletion", async () => {
+    for (const mode of ["drift", "delete"] as const) {
+      const cwd = makeWorkspace();
+      const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+      expect(git("init", "-q").status).toBe(0);
+      fs.writeFileSync(path.join(cwd, ".gitignore"), "bin/*\n", "utf8");
+      fs.mkdirSync(path.join(cwd, "bin"), { recursive: true });
+      fs.writeFileSync(path.join(cwd, "bin", "forced.bin"), "v1\n", "utf8");
+
+      const h = harness(cwd);
+      verdictExtension(h.pi as never);
+      await h.command("on");
+
+      // Force-staging changes only the index: the stamp the scan last saw is untouched.
+      expect(git("add", "-f", "bin/forced.bin").status).toBe(0);
+      await h.emit("tool_call", editCall("src/a.ts"));
+      if (mode === "drift") fs.appendFileSync(path.join(cwd, "bin", "forced.bin"), "drift\n", "utf8");
+      else fs.rmSync(path.join(cwd, "bin", "forced.bin"));
+
+      await h.emit("tool_call", verifierSpawn);
+      const paths = currentState(cwd).paths as string[];
+      expect(paths).toContain("bin/forced.bin");
+      expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+      expect(only(h.query()).result).toBe("unverified");
+    }
+  });
+
+  test("explicit off forgets the cycle: partialPaths goes with the mutations, nothing else changes", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.writeFileSync(path.join(cwd, "src", "manual.ts"), "manual\n", "utf8");
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query()).partialPaths).toEqual(["src/a.ts"]);
+
+    await h.command("off");
+    const q = only(h.query());
+    expect(q.mode).toBe("off");
+    expect(q.result).toBe("off");
+    expect(q.changes).toBe(0);
+    expect(q.paths).toEqual([]);
+    expect(q.partialPaths).toBeUndefined();
+  });
+
+  test("once disarmed by a verified stop: remembered approval answers while intact, disk drift after turn end drops it with no partialPaths", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+
+    let q = only(h.query());
+    expect(q.mode).toBe("off");
+    expect(q.result).toBe("verified");
+    expect(q.paths).toEqual(["src/a.ts"]);
+    expect(q.partialPaths).toBeUndefined();
+
+    fs.appendFileSync(path.join(cwd, "src", "a.ts"), "drift\n", "utf8");
+    q = only(h.query());
+    expect(q.mode).toBe("off");
+    expect(q.result).toBe("off");
+    expect(q.paths).toEqual([]);
+    expect(q.partialPaths).toBeUndefined();
+  });
+
+  test("file staged-forced AFTER its first ignored collection counts on later drift and deletion", async () => {
+    for (const mode of ["drift", "delete"] as const) {
+      const cwd = makeWorkspace();
+      const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+      expect(git("init", "-q").status).toBe(0);
+      fs.writeFileSync(path.join(cwd, ".gitignore"), "bin/*\n", "utf8");
+      fs.mkdirSync(path.join(cwd, "bin"), { recursive: true });
+
+      const h = harness(cwd);
+      verdictExtension(h.pi as never);
+      await h.command("on");
+
+      // Build output created after arming: the first collection sees and ignores it.
+      fs.writeFileSync(path.join(cwd, "bin", "forced.bin"), "v1\n", "utf8");
+      await h.emit("tool_call", editCall("src/a.ts"));
+      await h.emit("tool_call", verifierSpawn);
+      expect(currentState(cwd).paths as string[]).toEqual(["src/a.ts"]);
+      expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+      expect(only(h.query()).result).toBe("verified");
+
+      // Only now, after that ignored collection, force-stage it — stamp untouched.
+      expect(git("add", "-f", "bin/forced.bin").status).toBe(0);
+      if (mode === "drift") fs.appendFileSync(path.join(cwd, "bin", "forced.bin"), "drift\n", "utf8");
+      else fs.rmSync(path.join(cwd, "bin", "forced.bin"));
+
+      const q = only(h.query());
+      expect(q.result).toBe("pending");
+      expect(q.paths).toEqual([]);
+      expect(q.partialPaths).toBeUndefined();
+      expect(currentState(cwd).paths as string[]).toContain("bin/forced.bin");
+    }
+  });
+
+  test("HEAD protects present ignored paths after git rm --cached: later drift and deletion still count", async () => {
+    for (const mode of ["drift", "delete"] as const) {
+      const cwd = makeWorkspace();
+      const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+      expect(git("init", "-q").status).toBe(0);
+      fs.writeFileSync(path.join(cwd, ".gitignore"), "bin/*\n", "utf8");
+      fs.mkdirSync(path.join(cwd, "bin"), { recursive: true });
+      fs.writeFileSync(path.join(cwd, "bin", "x.dll"), "v1\n", "utf8");
+      expect(git("add", "-f", ".gitignore", "bin/x.dll").status).toBe(0);
+      expect(git("-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "init").status).toBe(0);
+
+      const h = harness(cwd);
+      verdictExtension(h.pi as never);
+      await h.command("on");
+
+      // De-indexed but still committed: check-ignore now reports the path ignored,
+      // so only HEAD membership keeps a later change visible.
+      expect(git("rm", "-q", "--cached", "bin/x.dll").status).toBe(0);
+      await h.emit("tool_call", editCall("src/a.ts"));
+      if (mode === "drift") fs.appendFileSync(path.join(cwd, "bin", "x.dll"), "drift\n", "utf8");
+      else fs.rmSync(path.join(cwd, "bin", "x.dll"));
+
+      await h.emit("tool_call", verifierSpawn);
+      const paths = currentState(cwd).paths as string[];
+      expect(paths).toContain("bin/x.dll");
+      expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+      expect(only(h.query()).result).toBe("unverified");
+    }
+  });
+
+  test("a broken branch ref is a real HEAD-listing failure: nothing is filtered", async () => {
+    const cwd = makeWorkspace();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+    expect(git("init", "-q").status).toBe(0);
+    fs.writeFileSync(path.join(cwd, ".gitignore"), "bin/*\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "bin", "x.dll"), "v1\n", "utf8");
+    expect(git("add", "-f", ".gitignore", "bin/x.dll").status).toBe(0);
+    expect(git("-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "init").status).toBe(0);
+    expect(git("rm", "-q", "--cached", "bin/x.dll").status).toBe(0);
+
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    // Point the branch at a missing object: ls-tree HEAD now fails for real
+    // (not an unborn branch), so the drift must stay in the revision.
+    const branch = git("symbolic-ref", "-q", "HEAD").stdout.trim();
+    expect(branch).toMatch(/^refs\/heads\//);
+    const refPath = path.join(cwd, ".git", branch);
+    fs.mkdirSync(path.dirname(refPath), { recursive: true });
+    fs.writeFileSync(refPath, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n", "utf8");
+    expect(git("ls-tree", "-r", "--name-only", "HEAD").status).not.toBe(0);
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.appendFileSync(path.join(cwd, "bin", "x.dll"), "drift\n", "utf8");
+
+    await h.emit("tool_call", verifierSpawn);
+    expect(currentState(cwd).paths as string[]).toContain("bin/x.dll");
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    expect(only(h.query()).result).toBe("unverified");
+  });
+
+  test("an unborn branch (no HEAD yet) still filters ignored churn", async () => {
+    const cwd = makeWorkspace();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", shell: false });
+    expect(git("init", "-q").status).toBe(0);
+    expect(git("rev-parse", "--verify", "-q", "HEAD").status).toBe(1);
+    fs.writeFileSync(path.join(cwd, ".gitignore"), "bin/*\n", "utf8");
+    fs.mkdirSync(path.join(cwd, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "bin", "pre.bin"), "pre\n", "utf8");
+
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("on");
+
+    await h.emit("tool_call", editCall("src/a.ts"));
+    fs.rmSync(path.join(cwd, "bin", "pre.bin"));
+    fs.writeFileSync(path.join(cwd, "bin", "fresh.bin"), "out\n", "utf8");
+
+    await h.emit("tool_call", verifierSpawn);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    const q = only(h.query());
+    expect(q.result).toBe("verified");
+    expect(q.paths).toEqual(["src/a.ts"]);
   });
 });
 

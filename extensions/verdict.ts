@@ -179,8 +179,17 @@ export function isTransientArtifact(file: string): boolean {
   return parts.some((part) => ARTIFACT_DIRS[part] === true);
 }
 
-/** Whether any live file's full stamp differs; the gate's own artifacts never count. */
-export function stampChanged(before: StampScan, after: StampScan, keepPaths?: ReadonlySet<string>): boolean {
+/**
+ * Whether any live file's full stamp differs; the gate's own artifacts never count.
+ * `excludePaths` drops present or deleted files the caller proved git-ignored and
+ * untracked (never in HEAD or the index); a kept path wins over both filters.
+ */
+export function stampChanged(
+  before: StampScan,
+  after: StampScan,
+  keepPaths?: ReadonlySet<string>,
+  excludePaths?: ReadonlySet<string>,
+): boolean {
   // A path the cycle explicitly wrote or approved is never transient-filtered, even
   // when its name looks like churn (an explicit `.log` write counts, so its later
   // drift must drop the approval too).
@@ -188,11 +197,14 @@ export function stampChanged(before: StampScan, after: StampScan, keepPaths?: Re
     pathKey(name).startsWith(RECEIPT_PREFIX) || (isTransientArtifact(name) && keepPaths?.has(pathKey(name)) !== true);
   for (const [key, stamp] of after) {
     if (ignored(stamp.name)) continue;
+    if (keepPaths?.has(key) !== true && excludePaths?.has(key) === true) continue;
     const previous = before.get(key);
     if (!previous || !sameStamp(previous, stamp)) return true;
   }
   for (const [key, stamp] of before) {
-    if (!after.has(key) && !ignored(stamp.name)) return true;
+    if (after.has(key) || ignored(stamp.name)) continue;
+    if (keepPaths?.has(key) !== true && excludePaths?.has(key) === true) continue;
+    return true;
   }
   return false;
 }
@@ -250,6 +262,21 @@ export type VerdictQueryResponse = {
   mainReview: boolean;
   /** Approved files for `root`, relative with `/`, deduplicated, deleted included; empty unless `verified`. */
   paths: string[];
+  /**
+   * Fully attributed slice of an `unverified` revision after an authentic independent
+   * pass on exactly this revision (verifier receipt, valid checks, no fallback, no
+   * family conflict, no drift or running jobs). Same relative/deduplicated form as
+   * `paths`; absent unless `result` is `unverified` and that pass exists.
+   */
+  partialPaths?: string[];
+  /**
+   * `true` only when the observed receipt for exactly this revision is an authentic
+   * `fail` — verifier write, or accepted main-session fallback — with named checks and
+   * no drift since. Includes mixed/unattributed authorship: an authentic fail is never
+   * read as an authorship gap. Absent without a review, after a pass, or on a
+   * stale/spoofed receipt; absence of review is never a failure. Additive in version 1.
+   */
+  technicalFailure?: true;
   /** Whether the root was pinned (arm folder, `Project root:` line, destination, or restored pin); additive in version 1. */
   pinned: boolean;
   /** "operator" for `/verdict on|once <folder>`, "delegation" for a `Project root:` line or destination, else null. */
@@ -587,6 +614,8 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   let receiptReviewer: "verifier" | "main" | null = null;
   let fallbackIndependent = false;
   let acceptedFallbackRevision: string | null = null;
+  /** Revision with an authentic observed `fail`: a veto kept across re-review spawns until a pass replaces it. */
+  let failureRevision: string | null = null;
   /** Revision that already received its one normal review attempt (verifier spawn). */
   let reviewAttemptedRevision: string | null = null;
   /** Revision whose one review was already requested at turn end (same-revision re-ask guard). */
@@ -745,8 +774,122 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     }
   };
 
-  /** Keep-set for stamp comparisons: approved paths plus tracked transient drift. */
-  const rememberedKeep = (rootDir: string, before: StampScan, after: StampScan): ReadonlySet<string> => {
+  /**
+   * One batched ignore lookup for many candidates via stdin (never per file):
+   * `git check-ignore` is index-aware, so tracked and staged files are never
+   * reported ignored, and nested rules plus `!` exceptions come from git itself.
+   * Exit 1 means "none ignored", not failure; any other failure returns null and
+   * callers filter nothing. No enclosing repository returns an empty set.
+   */
+  const ignoredBatch = (rootDir: string, candidates: string[]): Set<string> | null => {
+    if (!candidates.length) return new Set();
+    if (!climbProjectRoot(rootDir)) return new Set();
+    try {
+      const run = spawnSync("git", ["-C", rootDir, "check-ignore", "-z", "--stdin"], {
+        encoding: "utf8",
+        shell: false,
+        timeout: 10_000,
+        input: `${candidates.join("\0")}\0`,
+      });
+      if (run.error || (run.status !== 0 && run.status !== 1)) return null;
+      return new Set(run.stdout.split("\0").filter(Boolean).map((p) => pathKey(p.replace(/\\/g, "/"))));
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Paths in HEAD under `rootDir` (cwd-relative subtree), or null when membership
+   * cannot be proven. The empty set is reserved for an unborn branch — symbolic
+   * HEAD whose ref does not exist yet (`show-ref --verify -q` exits 1) — because
+   * `ls-tree` exits 128 there and on every real failure (bad ref/object, corrupt
+   * repo) alike. A detached HEAD (symbolic-ref exits 1) goes straight to the
+   * listing, and any failure there is also null.
+   */
+  const headPaths = (rootDir: string): Set<string> | null => {
+    const run = (args: string[]) =>
+      spawnSync("git", ["-C", rootDir, ...args], { encoding: "utf8", shell: false, timeout: 10_000 });
+    try {
+      const sym = run(["symbolic-ref", "-q", "HEAD"]);
+      if (sym.error || (sym.status !== 0 && sym.status !== 1)) return null;
+      if (sym.status === 0) {
+        const branch = sym.stdout.trim();
+        if (!branch) return null;
+        const show = run(["show-ref", "--verify", "-q", branch]);
+        if (show.error) return null;
+        if (show.status === 1) return new Set();
+        if (show.status !== 0) return null;
+      }
+      const tree = run(["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
+      if (tree.error || tree.status !== 0) return null;
+      return new Set(tree.stdout.split("\0").filter(Boolean).map((p) => pathKey(p.replace(/\\/g, "/"))));
+    } catch {
+      return null;
+    }
+  };
+
+  /** Paths in the index under `rootDir` (cwd-relative subtree), one listing; failure → null. */
+  const indexPaths = (rootDir: string): Set<string> | null => {
+    try {
+      const run = spawnSync("git", ["-C", rootDir, "ls-files", "-z", "--cached"], {
+        encoding: "utf8",
+        shell: false,
+        timeout: 10_000,
+      });
+      if (run.error || run.status !== 0) return null;
+      return new Set(run.stdout.split("\0").filter(Boolean).map((p) => pathKey(p.replace(/\\/g, "/"))));
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Git-ignored, untracked candidates whose stamp changed, present or deleted.
+   * Either kind additionally must be absent from HEAD and the index: `git rm`
+   * and `git rm --cached` de-index a tracked file so check-ignore reports it
+   * again, while a staged-forced file is protected by the index even before any
+   * commit (a repo with no HEAD yet simply has no HEAD members). Any git
+   * failure while proving membership filters nothing.
+   */
+  const ignoredChangedPaths = (
+    rootDir: string,
+    before: StampScan,
+    after: StampScan,
+    keep: ReadonlySet<string>,
+  ): Set<string> => {
+    const present: string[] = [];
+    const deleted: string[] = [];
+    for (const [key, stamp] of after) {
+      const prev = before.get(key);
+      if ((!prev || !sameStamp(prev, stamp)) && !keep.has(key)) present.push(stamp.name);
+    }
+    for (const [key, stamp] of before) {
+      if (!after.has(key) && !keep.has(key)) deleted.push(stamp.name);
+    }
+    const candidates = [...present, ...deleted];
+    if (!candidates.length) return new Set();
+    const ignored = ignoredBatch(rootDir, candidates);
+    if (ignored === null) return new Set();
+    const hits = [...present, ...deleted].filter((name) => ignored.has(pathKey(name)));
+    if (!hits.length) return new Set();
+    const index = indexPaths(rootDir);
+    if (index === null) return new Set();
+    const head = headPaths(rootDir);
+    if (head === null) return new Set();
+    const result = new Set<string>();
+    for (const name of hits) {
+      const key = pathKey(name);
+      if (!head.has(key) && !index.has(key)) result.add(key);
+    }
+    return result;
+  };
+
+  /** Stamp filters: approved paths plus tracked transient drift kept; git-ignored churn excluded. */
+  const stampFilters = (
+    rootDir: string,
+    before: StampScan,
+    after: StampScan,
+  ): { keep: ReadonlySet<string>; exclude: ReadonlySet<string> } => {
     const keep = new Set(approvedKeepPaths(rootDir) ?? []);
     const candidates: string[] = [];
     for (const [key, stamp] of after) {
@@ -760,7 +903,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       const tracked = trackedBatch(rootDir, candidates);
       for (const candidate of candidates) if (tracked === null || tracked.has(pathKey(candidate))) keep.add(pathKey(candidate));
     }
-    return keep;
+    return { keep, exclude: ignoredChangedPaths(rootDir, before, after, keep) };
   };
 
   /** Every tracked root spelling (active first as stored, then parked), resolved once per call. */
@@ -870,7 +1013,8 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       return null;
     }
     const live = scanOwned(rememberedApproval.root);
-    if (stampChanged(rememberedApproval.scan, live, rememberedKeep(rememberedApproval.root, rememberedApproval.scan, live))) {
+    const filters = stampFilters(rememberedApproval.root, rememberedApproval.scan, live);
+    if (stampChanged(rememberedApproval.scan, live, filters.keep, filters.exclude)) {
       rememberedApproval = null;
       return null;
     }
@@ -946,6 +1090,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     fallbackReview = null;
     fallbackIndependent = false;
     acceptedFallbackRevision = null;
+    failureRevision = null;
     reviewAttemptedRevision = null;
     reviewRequestedRevision = null;
     rememberedApproval = null;
@@ -987,6 +1132,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     receiptReviewer: "verifier" | "main" | null;
     fallbackIndependent: boolean;
     acceptedFallbackRevision: string | null;
+    failureRevision: string | null;
     reviewAttemptedRevision: string | null;
     reviewRequestedRevision: string | null;
     onsetByCall: Map<string, number>;
@@ -1019,6 +1165,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     receiptReviewer,
     fallbackIndependent,
     acceptedFallbackRevision,
+    failureRevision,
     reviewAttemptedRevision,
     reviewRequestedRevision,
     onsetByCall: new Map(onsetByCall),
@@ -1059,6 +1206,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     receiptReviewer = cycle.receiptReviewer;
     fallbackIndependent = cycle.fallbackIndependent;
     acceptedFallbackRevision = cycle.acceptedFallbackRevision;
+    failureRevision = cycle.failureRevision;
     reviewAttemptedRevision = cycle.reviewAttemptedRevision;
     reviewRequestedRevision = cycle.reviewRequestedRevision;
     onsetByCall.clear();
@@ -1137,6 +1285,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       receiptReviewer = "main";
       const raw = text(record(input)?.content);
       observedReceipt = raw === undefined ? null : { raw, model, at: Date.now() };
+      noteObservedReceipt();
       return;
     }
     if (verifier && tool === "write" && lastVerifierAt && targets.length === 1 &&
@@ -1147,6 +1296,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       // Without declared content there is nothing bound to approve, so the disk is never read as a fallback.
       const raw = text(record(input)?.content);
       observedReceipt = raw === undefined ? null : { raw, model, at: Date.now() };
+      noteObservedReceipt();
       return;
     }
     // Any other observed write to a receipt path forges or replaces the artifact; void the observed one.
@@ -1552,12 +1702,17 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     );
     const transientCands = rawEscaped.filter((file) => isTransientArtifact(file) && !explicitPaths.has(pathKey(file)));
     const tracked = transientCands.length ? trackedBatch(root, transientCands) : null;
+    // Git-ignored untracked output (bin/obj churn, created or cleaned away):
+    // one stdin batch classifies every candidate, HEAD/index deletions still
+    // count, and a git failure filters nothing. Explicit paths were excluded above.
+    const ignored = ignoredChangedPaths(root, before, after, explicitPaths);
     const escaped = rawEscaped.filter(
       (file) =>
-        !isTransientArtifact(file) ||
-        explicitPaths.has(pathKey(file)) ||
-        tracked === null ||
-        tracked.has(pathKey(file)),
+        ignored?.has(pathKey(file)) !== true &&
+        (!isTransientArtifact(file) ||
+          explicitPaths.has(pathKey(file)) ||
+          tracked === null ||
+          tracked.has(pathKey(file))),
     );
     treeSnapshot = after;
     if (!escaped.length) return after;
@@ -1848,17 +2003,19 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     return null;
   };
 
-  const evaluate = (ctx: { cwd: string; models: ModelFacade }, sessionId: string): GateResult => {
-    const authors = new Set(mutations.map((mutation) => mutation.model));
-    if (authors.has(null)) {
-      return {
-        ok: false,
-        code: "unknown-author",
-        detail: "unattributed changes have no confirmed author; they can be reviewed but never verified",
-      };
-    }
-    // The receipt on disk is never read here: only the content captured on the verifier's
-    // own write can approve, so rewriting the file afterwards cannot forge a pass.
+  /**
+   * Receipt-only gate over `authorIds` (family veto per attributed author): the shared
+   * core of full evaluation and of the partial slice, which must prove the same pass
+   * while ignoring unattributed mutations for the veto. The receipt on disk is never
+   * read here: only the content captured on the verifier's own write can approve, so
+   * rewriting the file afterwards cannot forge a pass.
+   */
+  const evaluateReceipt = (
+    ctx: { cwd: string; models: ModelFacade },
+    sessionId: string,
+    authorIds: Iterable<string | null>,
+  ): GateResult => {
+    const authors = new Set(authorIds);
     if (!observedReceipt) {
       return { ok: false, code: "unknown-verifier", detail: "no identified verifier wrote this receipt" };
     }
@@ -1905,13 +2062,137 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       const verifier = reviewer ? ctx.models.family(reviewer) : null;
       if (!verifier) return { ok: false, code: "unknown-verifier", detail: "no identified verifier wrote this receipt" };
       for (const id of authors) {
-        const model = id && ctx.models.resolve(id);
+        // Unattributed ids never veto the receipt: their paths are excluded per
+        // path by the caller, and a null family would read as "unknown family".
+        if (id === null) continue;
+        const model = ctx.models.resolve(id);
         const result = applyFamilyVeto(gate, { author: model ? ctx.models.family(model) : null, verifier });
         if (!result.ok) return result;
       }
       return gate;
     } catch {
       return { ok: false, code: "unknown-family", detail: "could not resolve the observed models" };
+    }
+  };
+
+  const evaluate = (ctx: { cwd: string; models: ModelFacade }, sessionId: string): GateResult => {
+    const authors = new Set(mutations.map((mutation) => mutation.model));
+    if (authors.has(null)) {
+      return {
+        ok: false,
+        code: "unknown-author",
+        detail: "unattributed changes have no confirmed author; they can be reviewed but never verified",
+      };
+    }
+    return evaluateReceipt(ctx, sessionId, authors);
+  };
+
+  /**
+   * Fully attributed paths of the current revision after an authentic independent
+   * pass on exactly this revision: verifier-written receipt (never the main
+   * fallback), valid named checks, no family conflict for any attributed author.
+   * While off, no collect scanned drift into mutations, so the disk must still
+   * match the review photograph. Recomputed from live state at every query —
+   * never stored as approval — so turn end, root swaps and later drift all
+   * re-decide it. Running jobs are excluded by the caller (pending there).
+   */
+  const partialAttribution = (sessionId: string, scanned: StampScan | null): string[] => {
+    if (receiptReviewer !== "verifier" || !observedReceipt?.model || !liveModels || !root) return [];
+    const gate = evaluateReceipt(
+      { cwd: liveCwd || launchDir, models: liveModels },
+      sessionId,
+      mutations.map((mutation) => mutation.model),
+    );
+    if (!gate.ok) return [];
+    if (armed === "off") {
+      if (!reviewedStamps || !scanned) return [];
+      const keep = new Set([...mutations.map((mutation) => pathKey(mutation.path)), ...(approvedKeepPaths(root) ?? [])]);
+      if (stampChanged(reviewedStamps, scanned, keep, ignoredChangedPaths(root, reviewedStamps, scanned, keep))) return [];
+    }
+    const fully = new Map<string, { path: string; attributed: boolean }>();
+    for (const mutation of mutations) {
+      const key = pathKey(mutation.path);
+      const entry = fully.get(key) ?? {
+        path: scanned?.get(key)?.name ?? mutation.path,
+        attributed: mutation.model !== null,
+      };
+      entry.attributed = entry.attributed && mutation.model !== null;
+      fully.set(key, entry);
+    }
+    return [...fully.values()].filter((entry) => entry.attributed).map((entry) => entry.path);
+  };
+
+  /**
+   * Whether the current revision carries an authentic `fail`: content captured on the
+   * observed verifier (or accepted main-fallback) write only — a receipt rewritten on
+   * disk can never forge one — bound to exactly this revision, with named checks and
+   * no later mutation (any drift clears/revises the receipt first, in the active or a
+   * parked cycle alike, since `RootCycle` carries the receipt fields whole). The family
+   * veto guards passes only: a fail only ever blocks publishing, so no veto applies.
+   * The receipt is re-judged per query; only the fail's revision is remembered, as a
+   * veto across re-review attempts, so nothing in the cycle can forget it before a
+   * partner asks. No receipt, a pass, or a stale/spoofed receipt reads false.
+   */
+  const authenticTechnicalFailure = (
+    sessionId: string,
+    scanned?: StampScan | null,
+    includeSticky = true,
+  ): boolean => {
+    if (!mutations.length) return false;
+    const revision = revisionFor(sessionId);
+    // While off no collect turns drift into mutations, so the disk must still match
+    // the review photograph — the same guard `partialAttribution` applies to a pass.
+    if (armed === "off") {
+      if (!reviewedStamps || !scanned || !root) return false;
+      const keep = new Set([...mutations.map((mutation) => pathKey(mutation.path)), ...(approvedKeepPaths(root) ?? [])]);
+      if (stampChanged(reviewedStamps, scanned, keep, ignoredChangedPaths(root, reviewedStamps, scanned, keep))) return false;
+    }
+    // A fail already observed for this revision stays a veto across a new verifier
+    // attempt (the spawn clears the receipt fields) until a pass replaces it or the
+    // revision moves. Unlike `partialPaths` it is a veto, never a permission, so the
+    // jobs branch attaches it too instead of hiding it while work runs.
+    if (includeSticky && failureRevision === revision) return true;
+    if (!observedReceipt?.model || !receiptReviewer) return false;
+    let parsed: Receipt | undefined;
+    try {
+      parsed = record(JSON.parse(observedReceipt.raw)) as Receipt | undefined;
+    } catch {
+      return false;
+    }
+    if (!parsed || parsed.revision !== revision || parsed.verdict !== "fail") return false;
+    const checks = list(parsed.checks);
+    if (!checks.length || checks.some((check) => typeof check !== "string" || check.trim() === "")) return false;
+    if (lastVerifierAt < lastMutationAt || observedReceipt.at < lastMutationAt) return false;
+    if (receiptReviewer === "main" && acceptedFallbackRevision !== revision) return false;
+    return true;
+  };
+
+  /**
+   * Keep the sticky fail veto in step with each newly captured receipt. The veto is
+   * cleared only by a receipt that passes the full receipt gate (`evaluateReceipt`):
+   * a `pass` without checks, for another revision, from a forbidden family, or without
+   * an accepted fallback can never erase a prior authentic fail for this revision —
+   * a mere write replaces nothing. The full `evaluate` is not used: with mixed
+   * authorship a valid independent pass still clears the fail (the revision then
+   * answers `partialPaths`, never `verified`).
+   */
+  const noteObservedReceipt = (): void => {
+    if (!ownerSession || !observedReceipt) return;
+    // The just-captured receipt itself, never the sticky veto it may be replacing.
+    if (authenticTechnicalFailure(ownerSession, undefined, false)) {
+      failureRevision = revisionFor(ownerSession);
+      return;
+    }
+    if (!liveModels) return;
+    try {
+      const gate = evaluateReceipt(
+        { cwd: liveCwd || launchDir, models: liveModels },
+        ownerSession,
+        mutations.map((mutation) => mutation.model),
+      );
+      if (gate.ok) failureRevision = null;
+    } catch {
+      // Unprovable pass: the prior authentic fail for this revision stands.
     }
   };
 
@@ -1967,7 +2248,8 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         accumulatedApproval = null;
       } else {
         scanned ??= scanOwned(prev.root);
-        if (stampChanged(prev.scan, scanned, rememberedKeep(prev.root, prev.scan, scanned))) {
+        const filters = stampFilters(prev.root, prev.scan, scanned);
+        if (stampChanged(prev.scan, scanned, filters.keep, filters.exclude)) {
           rememberedApproval = null;
           // Accumulated paths stay: their own stamps decide at the next query or approval.
           // No snapshot hand-off needed: the approved base was seeded at approval, so
@@ -1990,10 +2272,15 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     const running = liveRunningJobs();
     if (running.length) {
       const ids = running.map((job) => text(record(job)?.id) ?? "job").join(", ");
+      // A fail is a veto, not a permission: it stays attached while jobs run, so
+      // starting unrelated work can never open a publish window the fail had closed.
+      const failureExtra = authenticTechnicalFailure(sessionId, scanned)
+        ? { technicalFailure: true as const }
+        : undefined;
       if (blocks >= MAX_BLOCKS) {
-        return respondWith("unverified", `background work still running (${ids}); block budget exhausted`);
+        return respondWith("unverified", `background work still running (${ids}); block budget exhausted`, failureExtra);
       }
-      return respondWith("pending", `background work still running (${ids})`);
+      return respondWith("pending", `background work still running (${ids})`, failureExtra);
     }
     if (approved && mutations.length === 0) {
       return respondWith("verified", `verified revision ${approved.revision}`, {
@@ -2017,7 +2304,9 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       if (armed === "off") {
         scanned ??= root ? scanOwned(root) : null;
         const keep = new Set([...mutations.map((mutation) => pathKey(mutation.path)), ...(root ? approvedKeepPaths(root) ?? [] : [])]);
-        if (!root || !reviewedStamps || !scanned || stampChanged(reviewedStamps, scanned, keep)) {
+        const exclude =
+          root && reviewedStamps && scanned ? ignoredChangedPaths(root, reviewedStamps, scanned, keep) : new Set<string>();
+        if (!root || !reviewedStamps || !scanned || stampChanged(reviewedStamps, scanned, keep, exclude)) {
           return respondWith("pending", "disk differs from the review photograph; a receipt alone does not revalidate while verdict is off");
         }
       }
@@ -2027,21 +2316,47 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         ].map((entry) => entry.path),
       });
     }
-    // Unattributed changes never authorize publishing; whether they read pending or
-    // unverified depends solely on the one-review ask/attempt state below.
-    if (blocks >= MAX_BLOCKS) return respondWith("unverified", gate.detail);
+    // Unattributed changes never authorize publishing the whole revision; whether
+    // they read pending or unverified depends solely on the one-review ask/attempt
+    // state below. An unverified answer may still carry the fully attributed slice
+    // (`partialPaths`) when an authentic independent pass covers this revision.
+    const partialExtra = (): Partial<VerdictQueryResponse> | undefined => {
+      const partialPaths = partialAttribution(sessionId, scanned);
+      return partialPaths.length ? { partialPaths } : undefined;
+    };
+    // An authentic fail on this revision rides every non-approved answer (jobs branch
+    // above attaches it too) so a partner blocks on the failure itself instead of mistaking
+    // mixed authorship for "review still owed". `evaluate` keeps its unknown-author
+    // precedence for the stop one-review settle; this only labels the query answer.
+    const withFailure = (extra?: Partial<VerdictQueryResponse>): Partial<VerdictQueryResponse> | undefined => {
+      const failure = authenticTechnicalFailure(sessionId, scanned);
+      if (!failure && !extra) return undefined;
+      return { ...extra, ...(failure ? { technicalFailure: true as const } : {}) };
+    };
+    if (blocks >= MAX_BLOCKS) {
+      return respondWith(
+        "unverified",
+        gate.detail,
+        gate.code === "unknown-author" ? withFailure(partialExtra()) : withFailure(),
+      );
+    }
     if (gate.code === "unknown-author") {
       // Reading the query never consumes the one review: pending until it was asked
       // (at turn end) or attempted, unverified from then on, without insisting.
       return reviewAttempted()
-        ? respondWith("unverified", gate.detail)
-        : respondWith("pending", `${gate.detail}; a single normal review may still be requested at turn end`);
+        ? respondWith("unverified", gate.detail, withFailure(partialExtra()))
+        : respondWith(
+            "pending",
+            `${gate.detail}; a single normal review may still be requested at turn end`,
+            withFailure(),
+          );
     }
     return respondWith(
       "pending",
       fallbackReview
         ? `${gate.detail}; verifier unavailable: main session may verify and write the receipt`
         : gate.detail,
+      withFailure(),
     );
   };
 
@@ -2378,6 +2693,9 @@ export default function verdictExtension(pi: ExtensionAPI): void {
           `blocks: ${blocks}/${MAX_BLOCKS}`,
           `outcome: ${outcome}`,
           `gate: ${gate ? (gate.ok ? "satisfied" : gate.code) : "inactive"}`,
+          ...(ownerSession && mutations.length && authenticTechnicalFailure(ownerSession)
+            ? [`technicalFailure: yes`]
+            : []),
           `reviewer: ${receiptReviewer ?? "<none>"}`,
           `independent: ${receiptReviewer === "verifier" ? "yes" : receiptReviewer === "main" && observedReceipt?.model && fallbackIndependent ? "yes" : "no"}`,
           ...(remembered
@@ -2437,6 +2755,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         if (!writeState(ctx.cwd, sessionId)) {
           return { block: true, reason: "Verdict could not publish its state file; verification cannot start." };
         }
+        if (authenticTechnicalFailure(sessionId, scanned)) failureRevision = revisionFor(sessionId);
         verifierModel = null;
         observedReceipt = null;
         receiptReviewer = null;

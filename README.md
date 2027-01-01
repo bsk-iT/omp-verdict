@@ -92,7 +92,8 @@ Caminhos soltos em pedidos e tarefas nunca fixam raiz. Leitura e notas no vault 
 - **A qualidade depende do verificador.** Um `pass` dado sem rodar nada ainda passa; as checagens ficam registradas para você auditar.
 - **Pastas geradas ficam fora da varredura.** Mudança feita só por shell em `dist`, `build` ou `node_modules` não é detectada.
 - **Artefatos transitórios ficam fora da varredura** (`logs/`, `test-results/`, `playwright-report/`, logs rotacionados). Fonte, fixtures e arquivo rastreado pelo Git nunca são ignorados.
-- **Mudança sem autor nunca aprova:** uma revisão normal é pedida uma vez e o turno encerra `unverified`, sem insistir. **Não autoriza publicar.**
+- **Saída ignorada do Git fica fora da varredura** (`bin/`, `obj/` de build, criada ou removida por `clean` — uma consulta em lote ao `git check-ignore`). Rastreado ou staged (inclusive forçado) e deleção em HEAD/índice sempre contam.
+- **Mudança sem autor nunca aprova a revisão inteira:** uma revisão normal é pedida uma vez e o turno encerra `unverified`, sem insistir. Com PASS independente autêntico na revisão atual, a consulta traz `partialPaths` só com os caminhos totalmente atribuídos — o restante **não autoriza publicar** e nada vira `verified`. Com FAIL autêntico do verifier na revisão atual, a consulta traz `technicalFailure: true` — inclusive com autoria mista — para o parceiro bloquear pela falha, e não pela autoria; sem revisão, o campo não aparece.
 - **Retomar a sessão recomeça a base.** Termine a verificação na mesma sessão.
 
 A [referência técnica](docs/REFERENCIA.md) traz o formato do comprovante, a consulta entre extensões, as regras de autoria, a lista completa de limites e as medições.

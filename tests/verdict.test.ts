@@ -380,6 +380,32 @@ describe("escapedPaths", () => {
     expect(stampChanged(scan({ "run.log": 1 }), scan({ "run.log": 2 }))).toBe(true);
     expect(stampChanged(scan({ "test-results/config.ts": 1 }), scan({ "test-results/config.ts": 2 }))).toBe(true);
   });
+
+  test("excludePaths drops proven ignored churn and deletions, unless the path is kept", () => {
+    const before = scan({ "bin/out.dll": 1, "src/a.ts": 1 });
+    // Present churn and a clean deletion of excluded paths never count...
+    expect(stampChanged(before, scan({ "src/a.ts": 1 }), undefined, new Set(["bin/out.dll"]))).toBe(false);
+    expect(
+      stampChanged(
+        scan({ "bin/out.dll": 1 }),
+        scan({ "bin/out.dll": 2 }),
+        undefined,
+        new Set(["bin/out.dll"]),
+      ),
+    ).toBe(false);
+    // ...but a kept (explicit/approved) path always counts, deleted or present.
+    expect(stampChanged(before, scan({ "src/a.ts": 1 }), new Set(["bin/out.dll"]), new Set(["bin/out.dll"]))).toBe(true);
+    expect(
+      stampChanged(
+        scan({ "bin/out.dll": 1 }),
+        scan({ "bin/out.dll": 2 }),
+        new Set(["bin/out.dll"]),
+        new Set(["bin/out.dll"]),
+      ),
+    ).toBe(true);
+    // Without the exclusion proof the same deletion counts.
+    expect(stampChanged(before, scan({ "src/a.ts": 1 }))).toBe(true);
+  });
 });
 
 describe("isTransientArtifact", () => {
