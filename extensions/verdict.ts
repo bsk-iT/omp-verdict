@@ -613,7 +613,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   let fallbackReview: { parent: string; revision: string } | null = null;
   let receiptReviewer: "verifier" | "main" | null = null;
   let fallbackIndependent = false;
-  let acceptedFallbackRevision: string | null = null;
+  let fallbackAdmittedRevision: string | null = null;
   /** Revision with an authentic observed `fail`: a veto kept across re-review spawns until a pass replaces it. */
   let failureRevision: string | null = null;
   /** Revision that already received its one normal review attempt (verifier spawn). */
@@ -625,7 +625,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
   const reviewAttempted = (): boolean =>
     observedReceipt !== null ||
     reviewAttemptedRevision !== null ||
-    acceptedFallbackRevision !== null ||
+    fallbackAdmittedRevision !== null ||
     (ownerSession !== null && reviewRequestedRevision !== null && reviewRequestedRevision === revisionFor(ownerSession));
   /** Call-start sequence per pending mutating call, for provisional replacement rules. */
   const onsetByCall = new Map<string, number>();
@@ -1038,7 +1038,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     receiptReviewer = null;
     fallbackReview = null;
     fallbackIndependent = false;
-    acceptedFallbackRevision = null;
+    fallbackAdmittedRevision = null;
   };
 
   const binding = (cwd: string, sessionId: string): string =>
@@ -1089,7 +1089,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     receiptReviewer = null;
     fallbackReview = null;
     fallbackIndependent = false;
-    acceptedFallbackRevision = null;
+    fallbackAdmittedRevision = null;
     failureRevision = null;
     reviewAttemptedRevision = null;
     reviewRequestedRevision = null;
@@ -1131,7 +1131,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     fallbackReview: { parent: string; revision: string } | null;
     receiptReviewer: "verifier" | "main" | null;
     fallbackIndependent: boolean;
-    acceptedFallbackRevision: string | null;
+    fallbackAdmittedRevision: string | null;
     failureRevision: string | null;
     reviewAttemptedRevision: string | null;
     reviewRequestedRevision: string | null;
@@ -1164,7 +1164,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     fallbackReview: fallbackReview ? { ...fallbackReview } : null,
     receiptReviewer,
     fallbackIndependent,
-    acceptedFallbackRevision,
+    fallbackAdmittedRevision,
     failureRevision,
     reviewAttemptedRevision,
     reviewRequestedRevision,
@@ -1205,7 +1205,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     fallbackReview = cycle.fallbackReview;
     receiptReviewer = cycle.receiptReviewer;
     fallbackIndependent = cycle.fallbackIndependent;
-    acceptedFallbackRevision = cycle.acceptedFallbackRevision;
+    fallbackAdmittedRevision = cycle.fallbackAdmittedRevision;
     failureRevision = cycle.failureRevision;
     reviewAttemptedRevision = cycle.reviewAttemptedRevision;
     reviewRequestedRevision = cycle.reviewRequestedRevision;
@@ -1276,7 +1276,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
       model !== null &&
       parentCallId === null &&
       fallbackReview &&
-      acceptedFallbackRevision === revisionFor(ownerSession) &&
+      fallbackAdmittedRevision === revisionFor(ownerSession) &&
       tool === "write" &&
       targets.length === 1 &&
       samePath(receiptTarget, path.resolve(launchDir, targets[0]))
@@ -1583,8 +1583,14 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     writeState(launchDir, ownerSession);
   };
 
-  /** A same-family or author-as-reviewer main review needs operator acceptance for this revision. */
-  const fallbackNeedsAccept = (ctx: { models: ModelFacade }, callId: unknown): boolean => {
+  /**
+   * Whether a main review lacks independence for this revision (same family as any
+   * author, the author as reviewer, or an unresolvable family). Recorded as
+   * non-independent in the answer — never a gate on operator consent, which no
+   * longer exists: after a real provider failure the fallback review is admitted
+   * automatically and labelled, not accepted.
+   */
+  const fallbackLacksIndependence = (ctx: { models: ModelFacade }, callId: unknown): boolean => {
     try {
       const reviewerId = text(callId) ? mainCalls.get(text(callId) as string) : undefined;
       if (!reviewerId) return true;
@@ -2044,12 +2050,14 @@ export default function verdictExtension(pi: ExtensionAPI): void {
           detail: "main-session reviewer identity was not observed on the receipt write",
         };
       }
-      // Accepted at the receipt write's tool_call for exactly this revision.
-      if (acceptedFallbackRevision !== revisionFor(sessionId)) {
+      // Admitted automatically at the receipt write's tool_call for exactly this
+      // revision (real provider failure only; independence is recorded separately
+      // in `fallbackIndependent`, so admission never fakes operator acceptance).
+      if (fallbackAdmittedRevision !== revisionFor(sessionId)) {
         return {
           ok: false,
           code: "non-independent",
-          detail: "main-session review was not accepted as non-independent for this revision",
+          detail: "main-session review was not admitted as a fallback for this revision",
         };
       }
       return gate;
@@ -2163,7 +2171,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
     const checks = list(parsed.checks);
     if (!checks.length || checks.some((check) => typeof check !== "string" || check.trim() === "")) return false;
     if (lastVerifierAt < lastMutationAt || observedReceipt.at < lastMutationAt) return false;
-    if (receiptReviewer === "main" && acceptedFallbackRevision !== revision) return false;
+    if (receiptReviewer === "main" && fallbackAdmittedRevision !== revision) return false;
     return true;
   };
 
@@ -2761,7 +2769,7 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         receiptReviewer = null;
         fallbackReview = null;
         fallbackIndependent = false;
-        acceptedFallbackRevision = null;
+        fallbackAdmittedRevision = null;
         // The collect scan at spawn is the photograph the receipt will approve;
         // state writes after it land under the receipt prefix, which stamps ignore.
         reviewedStamps = scanned ?? treeSnapshot;
@@ -2806,13 +2814,13 @@ export default function verdictExtension(pi: ExtensionAPI): void {
         if (!mainFallback) {
           return { block: true, reason: `${RECEIPT_DIR}/ is written by the ${VERIFIER_AGENT} subagent, not by this session` };
         }
-        // Unattributed changes can never settle verified, so a fallback acceptance
-        // here would be theater: refuse before any dialog, whatever the families.
+        // Unattributed changes can never settle verified, so admitting a fallback
+        // review here would be theater: refuse whatever the families.
         if (mutations.some((mutation) => mutation.model === null)) {
           return {
             block: true,
             reason:
-              "Verdict: this revision has unattributed changes, so no main-session review can settle it as verified. The fallback receipt would be useless; receipt write blocked before any acceptance dialog. Let the turn settle unverified after the verifier attempt.",
+              "Verdict: this revision has unattributed changes, so no main-session review can settle it as verified. The fallback receipt would be useless; receipt write blocked. Let the turn settle unverified after the verifier attempt.",
           };
         }
         const reviewerId = text(event.toolCallId) ? mainCalls.get(text(event.toolCallId) as string) : undefined;
@@ -2823,25 +2831,11 @@ export default function verdictExtension(pi: ExtensionAPI): void {
               "Verdict: main-session reviewer identity was not observed for this receipt write (no correlated message_end model). Receipt write blocked.",
           };
         }
-        const needsAccept = fallbackNeedsAccept(ctx, event.toolCallId);
-        if (needsAccept) {
-          if (!ctx.hasUI) {
-            return {
-              block: true,
-              reason:
-                "Verdict: the verifier is unavailable, but a main-session review would not be independent and there is no UI to accept it. Receipt write blocked.",
-            };
-          }
-          const accepted = await ctx.ui.confirm(
-            "Verdict: revisão não independente",
-            "O verifier falhou por erro de provedor. Gravar o receipt nesta sessão revisa o trabalho sem independência (mesma família ou autor entre os revisores). Aceitar só para esta revisão?",
-          );
-          if (!accepted) {
-            return { block: true, reason: "Verdict: main-session review declined by the operator. Receipt write blocked." };
-          }
-        }
-        fallbackIndependent = !needsAccept;
-        acceptedFallbackRevision = revisionFor(sessionId);
+        // Automatic after a real provider failure — no consent dialog anywhere.
+        // A same-family (or author-as-reviewer) review is admitted and recorded
+        // as non-independent (`independent: false`), never presented as accepted.
+        fallbackIndependent = !fallbackLacksIndependence(ctx, event.toolCallId);
+        fallbackAdmittedRevision = revisionFor(sessionId);
       }
       // No fixed root: launch-folder notes and device targets pass unobserved; any
       // other destination must fix a root first (see resolveToolRoot).

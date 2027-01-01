@@ -23,7 +23,7 @@
 
 Um agente de código encerra o turno dizendo "pronto", e nada confere se é verdade. O Verdict observa as alterações e só encerra como `verified` quando exatamente aquela versão foi revisada, por padrão por outro modelo.
 
-- **Revisor independente:** o `verifier` precisa ser de uma família de modelos diferente da de quem escreveu. A única exceção é o revisor reserva, e só com o seu aceite.
+- **Revisor independente:** o `verifier` precisa ser de uma família de modelos diferente da de quem escreveu. A única exceção é o revisor reserva após falha real de provedor — admitido automaticamente e registrado como não independente quando é da mesma família, nunca como aceite seu.
 - **O runtime mede, o agente relata:** a aprovação vale para a revisão calculada pela extensão. Se um arquivo observado mudar depois, ela cai.
 - **Leve:** uma extensão TypeScript e um agente. Sem servidor, sem CLI externo, sem dependências. Desligado, não injeta nada no contexto.
 
@@ -33,7 +33,7 @@ Um agente de código encerra o turno dizendo "pronto", e nada confere se é verd
 |---|---|
 | Portão | bloqueia o encerramento sem comprovante válido; depois de dois bloqueios na mesma revisão, encerra como `unverified`, nunca como concluído |
 | Autoria | identifica o modelo de cada escrita observada (inclusive subagentes); mudança sem autor é revisada e encerra `unverified` |
-| Revisor reserva | se o `verifier` cair por limite de uso ou falha do provedor, o modelo principal pode revisar; se a revisão não for independente, só vale com o seu aceite |
+| Revisor reserva | se o `verifier` cair por limite de uso ou falha do provedor, o modelo principal pode revisar; se a revisão não for independente, ela vale registrada como não independente, sem nenhum diálogo de consentimento |
 | Várias abas | cada sessão tem o próprio estado e o próprio projeto, mesmo com todas abertas na mesma pasta |
 | Consulta | outras extensões perguntam pelo evento `verdict:query` se o trabalho está aprovado e quais arquivos a aprovação cobre |
 | Medição | `scripts/measure.ts` lê o histórico do OMP: custo, bloqueios, retrabalho e delegações por rota, papel e modelo |

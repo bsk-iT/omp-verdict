@@ -2789,7 +2789,7 @@ describe("verdict:query protocol", () => {
     expect(q.independent).toBe(false);
   });
 
-  test("same-family main review needs acceptance, approves with it and is marked non-independent", async () => {
+  test("same-family main review proceeds automatically without any dialog and is marked non-independent", async () => {
     for (const mode of ["once", "on"] as const) {
       const cwd = makeWorkspace();
       const h = harness(cwd);
@@ -2800,7 +2800,7 @@ describe("verdict:query protocol", () => {
 
       const confirmsBefore = h.confirmCount();
       expect(toolBlocked(await mainWriteReceipt(h, cwd))).toBe(false);
-      expect(h.confirmCount()).toBe(confirmsBefore + 1);
+      expect(h.confirmCount()).toBe(confirmsBefore);
       expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
 
       const q = only(h.query());
@@ -2814,29 +2814,57 @@ describe("verdict:query protocol", () => {
     }
   });
 
-  test("same-family main review is blocked on refusal and without UI", async () => {
-    {
+  test("same-family main review proceeds without UI and with a would-be refusal never asked", async () => {
+    for (const opts of [{ hasUI: false }, { hasUI: true }] as const) {
       const cwd = makeWorkspace();
-      const h = harness(cwd);
+      const h = harness(cwd, SESSION, opts);
       verdictExtension(h.pi as never);
       await h.command("once");
       h.setConfirmAnswer(false);
       await h.emit("tool_call", editCall("src/a.ts"));
       await failLatestVerifier(h);
-      expect(toolBlocked(await mainWriteReceipt(h, cwd))).toBe(true);
-      expect(stopResult(await h.emit("session_stop"))).toBeDefined();
-    }
-    {
-      const cwd = makeWorkspace();
-      const h = harness(cwd, SESSION, { hasUI: false });
-      verdictExtension(h.pi as never);
-      await h.command("on");
-      await h.emit("tool_call", editCall("src/a.ts"));
-      await failLatestVerifier(h);
-      expect(toolBlocked(await mainWriteReceipt(h, cwd))).toBe(true);
+      expect(toolBlocked(await mainWriteReceipt(h, cwd))).toBe(false);
       expect(h.confirmCount()).toBe(0);
-      expect(stopResult(await h.emit("session_stop"))).toBeDefined();
+      expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+      const q = only(h.query());
+      expect(q.result).toBe("verified");
+      expect(q.reviewer).toBe("main");
+      expect(q.independent).toBe(false);
     }
+  });
+
+  test("same-family main fallback fail keeps the technicalFailure veto, then a pass clears it", async () => {
+    const cwd = makeWorkspace();
+    const h = harness(cwd);
+    verdictExtension(h.pi as never);
+    await h.command("once");
+    await h.emit("tool_call", editCall("src/a.ts"));
+    await failLatestVerifier(h);
+
+    const failContent = `${JSON.stringify(
+      { revision: currentRevision(cwd), verdict: "fail", checks: ["bun test: 1 fail"] },
+      null,
+      2,
+    )}\n`;
+    expect(
+      toolBlocked(await h.emit("tool_call", { toolName: "write", input: { path: receiptPathFor(cwd), content: failContent } })),
+    ).toBe(false);
+    expect(h.confirmCount()).toBe(0);
+
+    let q = only(h.query());
+    expect(q.reviewer).toBe("main");
+    expect(q.independent).toBe(false);
+    expect(q.result).toBe("pending");
+    expect(q.partialPaths).toBeUndefined();
+    expect(q.technicalFailure).toBe(true);
+
+    expect(toolBlocked(await mainWriteReceipt(h, cwd))).toBe(false);
+    expect(stopResult(await h.emit("session_stop"))).toBeUndefined();
+    q = only(h.query());
+    expect(q.result).toBe("verified");
+    expect(q.independent).toBe(false);
+    expect(q.technicalFailure).toBeUndefined();
+    expect(h.confirmCount()).toBe(0);
   });
 
   test("query mainReview tracks the fallback across failure, error, mutation, new spawn and approval", async () => {
@@ -3016,7 +3044,7 @@ describe("verdict:query protocol", () => {
     }
   });
 
-  test("an unattributed change never reaches the fallback acceptance dialog", async () => {
+  test("an unattributed change never reaches a fallback receipt", async () => {
     const cwd = makeWorkspace();
     const h = harness(cwd);
     verdictExtension(h.pi as never);
@@ -3027,8 +3055,8 @@ describe("verdict:query protocol", () => {
     const spawn = await h.verifierSpawnManual();
     h.deliverProviderFailure(spawn, usageLimitMessage);
 
-    // No author, no approval possible: the useless acceptance is refused up front,
-    // before any dialog — while attributed revisions keep the normal policy below.
+    // No author, no approval possible: the useless fallback receipt is refused up
+    // front, whatever the families.
     const confirmsBefore = h.confirmCount();
     const refused = (await mainWriteReceipt(h, cwd)) as { reason?: string };
     expect(toolBlocked(refused)).toBe(true);

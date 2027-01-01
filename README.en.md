@@ -23,11 +23,11 @@
 
 A coding agent ends its turn saying "done", and nothing checks whether that is true. Verdict watches the changes and only settles as `verified` once that exact version has been reviewed, by another model by default.
 
-- **Independent reviewer:** the `verifier` must belong to a different model family than whoever wrote the code. The only exception is the fallback reviewer, and only with your consent.
+- **Independent reviewer:** the `verifier` must belong to a different model family than whoever wrote the code. The only exception is the fallback reviewer after a real provider failure — admitted automatically and recorded as non-independent when it shares the family, never presented as your consent.
 - **The runtime measures, the agent reports:** approval applies to the revision computed by the extension. If an observed file changes afterwards, the approval is dropped.
 - **Light:** one TypeScript extension and one agent. No server, no external CLI, no dependencies. When off, it adds nothing to the context.
 
-The extension's questions to the user are in Portuguese.
+Notices from the extension are in Portuguese.
 
 ## Features
 
@@ -35,7 +35,7 @@ The extension's questions to the user are in Portuguese.
 |---|---|
 | Gate | blocks the turn from settling without a valid receipt; after two blocks on the same revision it settles as `unverified`, never as done |
 | Authorship | identifies the model behind each observed write (subagents included); a change with no observed author is reviewed and settles as `unverified` |
-| Fallback reviewer | if the `verifier` fails because of a usage limit or a provider error, the main model may review; if that review is not independent, it only counts with your consent |
+| Fallback reviewer | if the `verifier` fails because of a usage limit or a provider error, the main model may review; if that review is not independent, it counts recorded as non-independent, with no consent dialog |
 | Multiple tabs | each session has its own state and its own project, even when they all start in the same folder |
 | Query | other extensions ask through the `verdict:query` event whether the work is approved and which files the approval covers |
 | Measurement | `scripts/measure.ts` reads the OMP history: cost, blocks, rework and delegations by route, role and model |
